@@ -1,0 +1,5 @@
+{
+  "name": "my-mods",
+  "owner": { "name": "Oscar45397" },
+  "plugins": [{ "name": "model-router", "source": "./" }]
+}
