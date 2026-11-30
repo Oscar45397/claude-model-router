@@ -19,6 +19,34 @@ export const RESEND_SIMILARITY = 0.6
 /** How long after a helper finished a re-sent brief still points back at it. */
 export const RESEND_WINDOW_MS = 30 * 60 * 1000
 
+/** Clean, quick runs of a task a lesson lifted before the lesson drops a tier again. */
+export const CLEAN_RUNS_TO_LOWER = 3
+
+/** A lesson seen once is dropped after this long; one confirmed twice stays. */
+export const LESSON_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+/** Times a lesson must be learned before it may lift a helper above the lead's model. */
+export const HITS_ABOVE_LEAD = 2
+
+/** Failed tool calls a helper also needs before running long lifts it above the lead's model. */
+export const ERRORS_ABOVE_LEAD = 3
+
+/** Evidence points a "go stronger?" suggestion needs. */
+export const SUGGEST_SCORE = 2
+
+/** Tool calls a lead turn needs before its own "this is beyond me" counts as a real attempt. */
+export const REAL_ATTEMPT_CALLS = 5
+
+/** How long after a turn a "still broken" still points back at it. */
+export const RETRY_WINDOW_MS = 30 * 60 * 1000
+
+/** Words that say the last turn did not do the job. */
+export const RETRY =
+  /\b(still (not|doesn'?t|don'?t|isn'?t|broken|fail\w*|wrong|the same|happening|there|getting)|didn'?t (work|fix|help|change)|doesn'?t work|not (fixed|working)|try again|same (error|issue|problem|bug)|that'?s (wrong|not (it|right))|wrong again|it'?s (still )?broken|you broke|made it worse|that broke)\b/i
+
+/** The line the lead ends a message with when, after a real attempt, part of the work is beyond it. */
+export const STRONGER = /^\s*Stronger model suggested:\s*(.+)$/im
+
 /** Steps a helper on each tier gets before the next tier up takes over. */
 export const STEP_CAP: Record<RouterTier, number> = {
   haiku: 15,
@@ -126,6 +154,7 @@ export function addLesson(
       minTier: higher(old.minTier, minTier) ?? minTier,
       struggled: higher(old.struggled, struggled) ?? struggled,
       hits: old.hits + 1,
+      cleanRuns: 0,
       why,
       at,
     }
@@ -144,6 +173,67 @@ export function addLesson(
   return [...lessons, fresh].sort((x, y) => y.at - x.at).slice(0, MAX_LESSONS)
 }
 
+/**
+ * A task a lesson lifted ran cleanly: count it, and after enough clean runs
+ * lower the lesson a tier, or drop it once it is back at the tier that
+ * struggled. Lessons that only ever ratchet up would put everything on the
+ * dearest model in the end.
+ */
+export function noteCleanRun(lessons: readonly RouterLesson[], text: string): RouterLesson[] {
+  const match = matchLessons(lessons, text, FLOOR_SIMILARITY)[0]?.lesson
+  if (!match) return [...lessons]
+  const cleanRuns = (match.cleanRuns ?? 0) + 1
+  if (cleanRuns < CLEAN_RUNS_TO_LOWER) {
+    return lessons.map(l => (l === match ? { ...l, cleanRuns } : l))
+  }
+  const down = TIERS[rank(match.minTier) - 1]
+  if (!down || rank(down) <= rank(match.struggled)) return lessons.filter(l => l !== match)
+  return lessons.map(l => (l === match ? { ...l, minTier: down, cleanRuns: 0 } : l))
+}
+
+/** Drops lessons seen only once that are older than LESSON_TTL_MS. */
+export function pruneLessons(lessons: readonly RouterLesson[], now: number): RouterLesson[] {
+  return lessons.filter(l => l.hits >= 2 || now - l.at < LESSON_TTL_MS)
+}
+
+export type LeadTurnFacts = {
+  toolCalls: number
+  toolErrors: number
+  /** How many times the person said the same task still did not work. */
+  retries: number
+  answer: string
+}
+
+/**
+ * Whether a lead turn shows enough evidence that its model is out of its depth,
+ * and that evidence in plain words. A lead's own "this is beyond me" counts only
+ * after a real attempt, and never suffices alone.
+ */
+export function leadEvidence(t: LeadTurnFacts): { score: number; evidence: string[] } {
+  let score = 0
+  const evidence: string[] = []
+  if (t.toolErrors >= 6) {
+    score += 2
+    evidence.push(`${t.toolErrors} failed tool calls`)
+  } else if (t.toolErrors >= 3) {
+    score += 1
+    evidence.push(`${t.toolErrors} failed tool calls`)
+  }
+  if (t.retries >= 2) {
+    score += 2
+    evidence.push(`you said ${t.retries} times it still did not work`)
+  } else if (t.retries === 1) {
+    score += 1
+    evidence.push('you said it still did not work')
+  }
+  const said = STRONGER.exec(t.answer)?.[1]?.trim()
+  if (said && t.toolCalls >= REAL_ATTEMPT_CALLS) {
+    score += 1
+    evidence.push(`it said: ${said.length > 80 ? `${said.slice(0, 80)}…` : said}`)
+  }
+  return { score, evidence }
+}
+
 export function isLesson(value: unknown): value is RouterLesson {
   if (typeof value !== 'object' || value === null) return false
   const v = value as Record<string, unknown>
@@ -155,6 +245,7 @@ export function isLesson(value: unknown): value is RouterLesson {
     TIERS.includes(v.struggled as RouterTier) &&
     typeof v.why === 'string' &&
     typeof v.hits === 'number' &&
+    (v.cleanRuns === undefined || typeof v.cleanRuns === 'number') &&
     typeof v.at === 'number'
   )
 }

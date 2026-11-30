@@ -8,6 +8,8 @@ A Claude Code mod that makes your session's model the **lead agent** and hands s
 
 The lead's prompt cache stays warm, and each helper starts with a small, fresh context instead of the whole conversation.
 
+Optionally (`/router up opus` or `/router up fable`), a cheaper lead such as Sonnet can hand its hardest part to a stronger **expert** helper, but only with a concrete reason that a reviewer checks.
+
 ## Install
 
 At the prompt of a terminal Claude Code session:
@@ -32,8 +34,17 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 
 ## What it does
 
-- **Two helper subagents**: `model-router:quick-fix` (Haiku) and `model-router:worker` (Sonnet). A helper that cannot finish ends its report with a `HANDOFF:` line.
-- **A delegation section in the lead's system prompt**, telling it when to hand work off, how to write a brief that stands alone, and when to do it itself. It is only added when the lead is above Haiku and can use the Agent tool, and its text never changes between requests, so it does not break the prompt cache.
+- **Helper subagents**: `model-router:quick-fix` (Haiku) and `model-router:worker` (Sonnet), plus `model-router:expert` (Opus or Fable) when you turn it on. A helper that cannot finish ends its report with a `HANDOFF:` line.
+- **Effort per tier**: the router sets each helper's effort on every step, so it follows the helper's tier even after a mid-run handover. `/router effort` picks a preset:
+
+  | Preset | Haiku | Sonnet | Opus | Fable | Expert |
+  | --- | --- | --- | --- | --- | --- |
+  | lean | low | low | low | medium | medium |
+  | balanced (default) | low | medium | medium | high | high |
+  | thorough | medium | high | high | high | xhigh |
+
+  Your lead's own effort is left to you.
+- **A delegation section in the lead's system prompt**, telling it when to hand work off, how to write a brief that stands alone, when to do it itself, and when it may say a stronger model is needed. Its text depends only on the lead's model and your settings, so it does not change between requests and does not break the prompt cache.
 - **Routing of general-purpose subagents**: when the lead starts one without picking a model, Haiku sorts the task and the subagent runs on the cheapest tier that fits, never above the lead.
 - **Learning that persists across sessions**. A helper counts as struggling when it:
   - runs long (15 steps on Haiku, 35 on Sonnet), and the next tier takes over mid-run
@@ -41,7 +52,26 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
   - has 3 or more failed tool calls
   - gets the same task again from the lead after it finished (the same edit to a different file does not count)
 
-  Each struggle becomes a lesson, and similar tasks later start on the next tier up. Lessons never lift a helper above the lead's model.
+  Each struggle becomes a lesson, and similar tasks later start on the next tier up.
+
+### Keeping upgrades earned
+
+A stronger model always sounds like a good idea to the model asking for it, so every way up needs evidence:
+
+- **The expert** is refused unless the brief starts with `Why expert: <what was tried and what is beyond the lead>` and a cheap Haiku reviewer accepts that reason. The reviewer refuses vague reasons ("it is complex", "a stronger model is more capable") and refuses when unsure. At most two expert runs are allowed per lead turn.
+- **Above the lead's model**, a lesson must have been learned twice, and a helper that runs long must also have 3 or more failed tool calls. One re-send or one long run only ever earns the lead's own tier.
+- **Lessons come back down**: after 3 clean, quick runs of a lifted task, its lesson drops a tier, so the cheaper model gets another go. A lesson seen only once fades after 30 days.
+- **Sorting general-purpose subagents** never sends one above the lead.
+
+### Suggesting a stronger model
+
+When the session's own model looks stuck, the band above the prompt suggests moving up, with buttons to switch the session (`/model`), turn on the expert, or dismiss. It needs at least two points of evidence:
+
+- 3 failed tool calls in a lead turn is one point, 6 is two
+- saying the same task still does not work once is one point, twice is two
+- the lead ending its message with `Stronger model suggested: <reason>` is one point, and only after at least 5 tool calls
+
+A helper that fails at the highest tier it may use (a `HANDOFF:` or failed tool calls, plus another signal) suggests turning on the expert. Each task gets one suggestion at most, and a lead on Fable is never told to go higher.
 
 A line above the prompt shows helpers per model, estimated savings and lessons learned, with an Off button.
 
@@ -51,8 +81,10 @@ A line above the prompt shows helpers per model, estimated savings and lessons l
 | --- | --- |
 | `/router` | Status for this session |
 | `/router on` / `off` | Turn helpers and delegation on or off |
+| `/router up opus` / `up fable` / `up off` | Allow an expert helper above your session's model, reviewed per request |
+| `/router effort lean` / `balanced` / `thorough` | How hard helpers think on each tier |
 | `/router general on` / `off` | Route general-purpose subagents, or leave them alone |
-| `/router ai` / `rules` | Haiku sorts general-purpose tasks, or keyword rules do |
+| `/router ai` / `rules` | Haiku sorts general-purpose tasks and reviews expert requests, or keyword rules do |
 | `/router lessons` | List what it learned |
 | `/router forget` | Clear the lessons |
 | `/router reset` | Reset this session's stats |
@@ -63,7 +95,7 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 
 - `hooks/register.tsx`: the hooks (system prompt, subagent spawns, steps, tool calls, the band, `/router`)
 - `hooks/helpers.ts`: the helper definitions and the delegation instructions
-- `hooks/learn.ts`: lessons, task matching, struggle thresholds
-- `hooks/classify.ts`: tiers and the Haiku classifier
+- `hooks/learn.ts`: lessons, task matching, struggle thresholds, evidence for suggestions
+- `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
 - `tests/router.test.tsx`: run with `claude plugin test .`

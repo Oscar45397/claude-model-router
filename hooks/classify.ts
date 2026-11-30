@@ -89,3 +89,43 @@ export function parseVerdict(reply: string): Verdict | null {
     reason: clip(reason === '' ? 'classifier pick' : reason, 60),
   }
 }
+
+/** The line an expert brief must carry: why a stronger model is needed. */
+export const WHY_EXPERT = /^\s*Why expert:\s*(.{15,})$/im
+
+/**
+ * The reviewer an expert spawn has to pass. It leans the other way from the
+ * tier classifier: when unsure, it refuses, since a stronger model always
+ * sounds like a good idea to the model asking for it.
+ */
+export function judgeSystem(lead: RouterTier, up: RouterTier, times: number): string {
+  return `You review a lead coding agent's request to hand a task to a more expensive model. The lead runs on ${LABEL[lead]}; the expert runs on ${LABEL[up]}, about ${times}x the cost.
+
+Approve only when the brief gives a concrete reason a stronger model is needed:
+- a real attempt that failed: what was tried and what went wrong, or
+- a problem that is hard in a specific way: an unexplained failure, concurrency, security, a design decision with lasting consequences, a hard algorithm.
+
+Refuse when the reason is generic ("it is complex", "to be safe", "a stronger model is more capable", "for best results"), when the task is routine, or when the lead has not tried it. When unsure, refuse.
+
+Reply with exactly one line: approve | <reason in at most eight words>, or refuse | <what is missing, in at most twelve words>`
+}
+
+export type Judgement = { isApproved: boolean; reason: string }
+
+const JUDGEMENT = /\b(approve|refuse|deny)\b\s*[|:\-–—]?\s*(.*)/i
+
+export function parseJudgement(reply: string): Judgement | null {
+  const match = JUDGEMENT.exec(reply)
+  if (!match?.[1]) return null
+  const reason = (match[2] ?? '').split('\n')[0]?.trim().replace(/[.]+$/, '') ?? ''
+  return { isApproved: match[1].toLowerCase() === 'approve', reason: clip(reason || 'no reason given', 80) }
+}
+
+const ATTEMPT =
+  /\b(tried|attempt\w*|failed|fails|still|can'?t explain|couldn'?t|could not|unable|error|errors|broke|regress\w*|reproduc\w*)\b/i
+
+/** The reviewer's stand-in when Haiku cannot be asked: a hard kind of task, or a described attempt. */
+export function judgeByRules(why: string): Judgement {
+  if (HARD.test(why) || ATTEMPT.test(why)) return { isApproved: true, reason: 'names a hard problem or a failed attempt' }
+  return { isApproved: false, reason: 'say what you tried and why it is beyond you' }
+}

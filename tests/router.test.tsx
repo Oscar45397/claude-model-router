@@ -2,15 +2,26 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { classifyByRules, parseVerdict, tierOf } from '../hooks/classify'
+import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
-import { addLesson, isSameTask, matchLessons, pathsOf, similarity, wordsOf } from '../hooks/learn'
+import {
+  addLesson,
+  isSameTask,
+  leadEvidence,
+  matchLessons,
+  noteCleanRun,
+  pathsOf,
+  pruneLessons,
+  similarity,
+  wordsOf,
+} from '../hooks/learn'
 import { costOf } from '../hooks/pricing'
 
 const OPUS = 'claude-opus-5-5'
 const SONNET = 'claude-sonnet-5-5'
 const QUICK = 'model-router:quick-fix'
 const WORKER = 'model-router:worker'
+const EXPERT = 'model-router:expert'
 
 type Spawned = { subagentType: string; model: string | undefined; prompt: string }
 
@@ -21,7 +32,10 @@ type Seen = {
   registered: { name: string; model?: string; background?: true }[]
   spawns: Spawned[]
   stepModels: string[]
+  stepEfforts: (string | number | undefined)[]
   logs: string[]
+  toasts: string[]
+  modelSwitches: string[]
 }
 
 const BY_HAND = {
@@ -31,7 +45,17 @@ const BY_HAND = {
 
 /** Hooks beneath the mod that stand for the engine. */
 function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
-  const seen: Seen = { lead, reply, registered: [], spawns: [], stepModels: [], logs: [] }
+  const seen: Seen = {
+    lead,
+    reply,
+    registered: [],
+    spawns: [],
+    stepModels: [],
+    stepEfforts: [],
+    logs: [],
+    toasts: [],
+    modelSwitches: [],
+  }
   let agents = 0
   mock.store(on)
   mock.clock(on)
@@ -47,7 +71,14 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
   on('agent.spawn', (_, e) => {
     seen.spawns.push({ subagentType: e.subagentType, model: e.model, prompt: e.prompt })
     agents += 1
-    const own = e.subagentType === QUICK ? 'claude-haiku-5-5' : e.subagentType === WORKER ? SONNET : seen.lead
+    const own =
+      e.subagentType === QUICK
+        ? 'claude-haiku-5-5'
+        : e.subagentType === WORKER
+          ? SONNET
+          : e.subagentType === EXPERT
+            ? OPUS
+            : seen.lead
     return { model: e.model ?? own, agentId: `agent-${agents}` }
   })
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'base prompt', scope: 'shared' }] }))
@@ -55,6 +86,15 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
     seen.logs.push(e.text)
     return { value: undefined }
   })
+  on('ui.toast', (_, e) => {
+    seen.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('command.run', { command: 'model' }, (_, e) => {
+    seen.modelSwitches.push(e.args)
+    return { text: `Model set to ${e.args}` }
+  })
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   on('model.complete', () => ({
     value: {
       isAnswered: true,
@@ -65,6 +105,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_, e) {
     seen.stepModels.push(e.model)
+    seen.stepEfforts.push(e.effort)
     return {
       turnId: e.turnId,
       index: e.index,
@@ -80,7 +121,9 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
       },
     }
   })
-  on('tool.call', () => ({ result: {}, isError: true }))
+  on('tool.call', (_, e) =>
+    JSON.stringify(e).includes('fail') ? { result: {}, isError: true as const } : { result: {} },
+  )
   on('turn.complete', (_, e) => ({ text: e.answer }))
 
   return seen
@@ -109,6 +152,21 @@ async function spawnAs($: Engine, lead: string, subagentType: string, prompt: st
   return result.agentId
 }
 
+/** Like spawnAs, but resolves the refusal instead of throwing. */
+async function trySpawn($: Engine, lead: string, subagentType: string, prompt: string) {
+  calls += 1
+  return $.agent.spawn({
+    tool_use_id: `call-${calls}`,
+    subagentType,
+    prompt,
+    description: prompt.slice(0, 30),
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: lead,
+    background: true,
+    fork: false,
+  })
+}
+
 let turns = 0
 
 /** Runs one helper's loop: `steps` requests, `failedTools` failing tool calls, then its report. */
@@ -116,11 +174,12 @@ async function runHelper(
   $: Engine,
   agentId: string,
   model: string,
-  { steps = 2, failedTools = 0, answer = 'Fixed README.md line 3.' } = {},
+  { steps = 2, failedTools = 0, failedFirst = 0, answer = 'Fixed README.md line 3.' } = {},
 ): Promise<void> {
   turns += 1
   const turnId = `t-${turns}`
   await $.turn.start({ text: 'brief', turnId, agentId })
+  for (let i = 0; i < failedFirst; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test fail', agentId })
   for (let index = 0; index < steps; index += 1) {
     const stream = $.turn.step({ turnId, index, model, messageCount: 2, agentId })
     for await (const _ of stream) {
@@ -128,9 +187,40 @@ async function runHelper(
     }
     await stream.result
   }
-  for (let i = 0; i < failedTools; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test', agentId })
+  for (let i = 0; i < failedTools; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test fail', agentId })
   await $.turn.complete({ turnId, agentId, answer, durationMs: 500, isAborted: false, reason: 'answer' })
 }
+
+/** One turn of the lead itself: the prompt, `calls` tool calls of which `failed` fail, then its answer. */
+async function leadTurn(
+  $: Engine,
+  text: string,
+  { calls: count = 2, failed = 0, answer = 'Done.' } = {},
+): Promise<string> {
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+  turns += 1
+  const turnId = `lead-${turns}`
+  await $.turn.start({ text, turnId })
+  for (let i = 0; i < count; i += 1) {
+    await $.tool.call({ tool: 'Bash', command: i < failed ? 'npm test fail' : 'ls' })
+  }
+  await $.turn.complete({ turnId, answer, durationMs: 500, isAborted: false, reason: 'answer' })
+  return turnId
+}
+
+const BAND = {
+  plugin: 'model-router',
+  component: 'AbovePrompt',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+} as const
 
 const spawnFor =
   (seen: Seen) =>
@@ -144,7 +234,7 @@ const compose = ($: Engine, model: string, tools: string[]) =>
 const lastSpawn = (seen: Seen): Spawned | undefined => seen.spawns[seen.spawns.length - 1]
 
 describe('setting up the lead', () => {
-  test('registers a Haiku and a Sonnet helper that run in the background', async ($, on) => {
+  test('registers Haiku, Sonnet and expert helpers that run in the background', async ($, on) => {
     const seen = engine(on)
     const spawn = spawnFor(seen)
     await start($)
@@ -152,6 +242,7 @@ describe('setting up the lead', () => {
     expect(seen.registered).toEqual([
       { name: 'quick-fix', model: 'haiku', background: true },
       { name: 'worker', model: 'sonnet', background: true },
+      { name: 'expert', model: 'opus', background: true },
     ])
   })
 
@@ -167,7 +258,7 @@ describe('setting up the lead', () => {
     expect(section?.text).toContain('about 40x cheaper')
   })
 
-  test('a Sonnet lead gets only the Haiku helper; Haiku, no Agent tool, or off gets none', async ($, on) => {
+  test('a Sonnet lead gets only the Haiku helper; a Haiku lead or no Agent tool gets only the stronger-model note', async ($, on) => {
     engine(on)
     await start($)
     const onSonnet = await compose($, SONNET, ['Agent'])
@@ -176,9 +267,14 @@ describe('setting up the lead', () => {
     expect(text).not.toContain(WORKER)
 
     const onHaiku = await compose($, 'claude-haiku-5-5', ['Agent'])
-    expect(onHaiku.sections.some(s => s.id === 'model-router:delegation')).toBe(false)
+    const haikuText = onHaiku.sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    expect(haikuText).not.toContain(QUICK)
+    expect(haikuText).toContain('Stronger model suggested')
     const noAgent = await compose($, OPUS, ['Edit'])
-    expect(noAgent.sections.some(s => s.id === 'model-router:delegation')).toBe(false)
+    const noAgentText = noAgent.sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    expect(noAgentText).not.toContain(QUICK)
+    expect(noAgentText).toContain('Stronger model suggested')
+    expect(text).not.toContain(EXPERT)
 
     await $.command.run({ command: 'router', args: 'off', ...BY_HAND })
     const off = await compose($, OPUS, ['Agent'])
@@ -385,8 +481,9 @@ describe('pieces', () => {
     expect(classifyByRules('refactor the auth module')?.tier).toBe('opus')
   })
 
-  test('the lead section is fixed text per tier and absent for Haiku', () => {
-    expect(delegationSection('haiku', true)).toBeNull()
+  test('the lead section is fixed text per tier; a Fable lead without the Agent tool gets none', () => {
+    expect(delegationSection('fable', true, null, false)).toBeNull()
+    expect(delegationSection('haiku', true)).not.toContain(QUICK)
     expect(delegationSection('opus', true)).toBe(delegationSection('opus', true))
     expect(delegationSection('fable', false)).toContain('about 80x cheaper')
   })
@@ -394,5 +491,250 @@ describe('pieces', () => {
   test('a Haiku step costs far less than the same step on Opus', () => {
     const usage = { input_tokens: 2_000, output_tokens: 400, cache_read_input_tokens: 15_000, cache_creation_input_tokens: 0 }
     expect(costOf(usage, 'claude-haiku-5-5') * 20).toBeLessThan(costOf(usage, OPUS))
+  })
+})
+
+describe('effort', () => {
+  test('each helper runs at its tier effort, and a preset changes it', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const quick = await spawn($, QUICK, 'Fix the typo in README.md')
+    await runHelper($, quick, 'claude-haiku-5-5', { steps: 1 })
+    const worker = await spawn($, WORKER, 'Add a --verbose flag to cli.ts')
+    await runHelper($, worker, SONNET, { steps: 1 })
+    expect(seen.stepEfforts).toEqual(['low', 'medium'])
+
+    await $.command.run({ command: 'router', args: 'effort lean', ...BY_HAND })
+    const lean = await spawn($, WORKER, 'Add a --quiet flag to cli.ts')
+    await runHelper($, lean, SONNET, { steps: 1 })
+    expect(seen.stepEfforts[2]).toBe('low')
+  })
+
+  test('a helper that moves up a tier takes that tier effort', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+
+    expect(seen.stepEfforts.slice(0, 15).every(x => x === 'low')).toBe(true)
+    expect(seen.stepEfforts.slice(15)).toEqual(['medium', 'medium'])
+  })
+})
+
+describe('the expert above the lead', () => {
+  const WHY = 'Why expert: tried twice, the sync test still deadlocks and I cannot explain the lock order\n'
+
+  test('is off by default and refused', async ($, on) => {
+    engine(on, SONNET)
+    await start($)
+    const result = await trySpawn($, SONNET, EXPERT, `${WHY}Fix the deadlock in sync/engine.ts`)
+
+    expect(result.deny).toContain('/router up opus')
+  })
+
+  test('with /router up opus a Sonnet lead is told about it and sees it; an Opus lead does not', async ($, on) => {
+    const seen = engine(on, SONNET)
+    await start($)
+    await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
+    const text = (await compose($, SONNET, ['Agent'])).sections.find(s => s.id === 'model-router:delegation')?.text
+    expect(text).toContain(EXPERT)
+    expect(text).toContain('Why expert:')
+    const provider = { plugin: 'model-router', tier: 'user' } as const
+    expect((await $.agent.offer({ agent: EXPERT, description: 'x', source: 'plugin', provider })).isOffered).toBe(true)
+
+    seen.lead = OPUS
+    expect((await $.agent.offer({ agent: EXPERT, description: 'x', source: 'plugin', provider })).isOffered).toBe(false)
+  })
+
+  test('needs a Why expert line', async ($, on) => {
+    engine(on, SONNET)
+    await start($)
+    await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
+    const result = await trySpawn($, SONNET, EXPERT, 'Fix the deadlock in sync/engine.ts')
+
+    expect(result.deny).toContain('Why expert:')
+  })
+
+  test('runs on Opus when the reviewer approves, and is refused when it does not', async ($, on) => {
+    const seen = engine(on, SONNET, 'approve | failed attempts and a deadlock')
+    await start($)
+    await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
+    await trySpawn($, SONNET, EXPERT, `${WHY}Fix the deadlock in sync/engine.ts`)
+    expect(lastSpawn(seen)?.model).toBeUndefined() // the expert is registered on Opus already
+
+    seen.reply = 'refuse | no attempt or specific difficulty'
+    const refused = await trySpawn($, SONNET, EXPERT, 'Why expert: this is a complex and important feature\nAdd dark mode')
+    expect(refused.deny).toContain('no attempt or specific difficulty')
+    expect(seen.logs.some(l => l.includes('expert refused'))).toBe(true)
+    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    expect(status.text).toContain('1 expert request refused')
+  })
+
+  test('runs on Fable with /router up fable, at most twice in one lead turn', async ($, on) => {
+    const seen = engine(on, OPUS, 'approve | concrete failed attempt')
+    await start($)
+    await $.command.run({ command: 'router', args: 'up fable', ...BY_HAND })
+    await $.turn.start({ text: 'build the sync engine', turnId: 'lead-x' })
+    await trySpawn($, OPUS, EXPERT, `${WHY}Fix the deadlock in sync/engine.ts`)
+    expect(lastSpawn(seen)?.model).toBe('fable')
+    await trySpawn($, OPUS, EXPERT, `${WHY}Fix the race in sync/queue.ts`)
+    const third = await trySpawn($, OPUS, EXPERT, `${WHY}Fix the leak in sync/cache.ts`)
+
+    expect(third.deny).toContain('limit for one turn')
+  })
+})
+
+describe('keeping upgrades earned', () => {
+  test('a lesson goes above the lead only once it has been learned twice', async ($, on) => {
+    const seen = engine(on, SONNET)
+    const spawn = spawnFor(seen)
+    await start($)
+    await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
+
+    const first = await spawn($, WORKER, 'Make the webhook retry queue handle timeouts in webhook/queue.ts')
+    await runHelper($, first, SONNET, { failedTools: 4 })
+    const second = await spawn($, WORKER, 'Handle timeouts in the webhook retry queue (webhook/queue.ts)')
+    expect(lastSpawn(seen)?.model).toBeUndefined() // once is not enough to pass Sonnet, the lead
+
+    await runHelper($, second, SONNET, { failedTools: 4 })
+    await spawn($, WORKER, 'Webhook retry queue timeouts in webhook/queue.ts, handle them')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+  })
+
+  test('running long lifts a helper above the lead only with failed tool calls behind it', async ($, on) => {
+    const seen = engine(on, SONNET)
+    const spawn = spawnFor(seen)
+    await start($)
+    await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
+
+    const calm = await spawn($, WORKER, 'Write tests for the CSV exporter in export/csv.ts')
+    await runHelper($, calm, SONNET, { steps: 37 })
+    expect(seen.stepModels.every(m => m === SONNET)).toBe(true)
+
+    seen.stepModels.length = 0
+    const failing = await spawn($, WORKER, 'Write tests for the PDF exporter in export/pdf.ts')
+    await runHelper($, failing, SONNET, { steps: 37, failedFirst: 3 })
+    expect(seen.stepModels.slice(35)).toEqual(['opus', 'opus'])
+  })
+
+  test('clean runs bring a lesson back down so the cheap model gets another go', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+
+    for (const file of ['a.test.ts', 'b.test.ts', 'c.test.ts']) {
+      const lifted = await spawn($, QUICK, `Fix the flaky date parser test in ${file}`)
+      expect(lastSpawn(seen)?.model).toBe('sonnet')
+      await runHelper($, lifted, SONNET, { steps: 2 })
+    }
+    await spawn($, QUICK, 'Fix the flaky date parser test in d.test.ts')
+    expect(lastSpawn(seen)?.model).toBeUndefined()
+  })
+})
+
+describe('suggesting a stronger model', () => {
+  test('many failed tool calls on the lead show a suggestion; Switch runs /model', async ($, on) => {
+    const seen = engine(on, SONNET)
+    await start($)
+    await leadTurn($, 'Fix the flaky integration tests', { calls: 8, failed: 6 })
+    expect(seen.toasts.some(t => t.includes('looks stuck'))).toBe(true)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /Sonnet looks stuck.*6 failed tool calls/ })).toBeDefined()
+    await ui.press({ key: 'router-switch' })
+    expect(seen.modelSwitches).toEqual(['opus'])
+    expect(await ui.find({ type: 'Text', text: /looks stuck/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('the lead saying it is stuck counts only after a real attempt, and never alone', async ($, on) => {
+    const seen = engine(on, SONNET)
+    await start($)
+    const stuck = 'I could not get it working.\nStronger model suggested: the lock order is beyond me'
+    await leadTurn($, 'Fix the deadlock in sync', { calls: 2, answer: stuck })
+    await leadTurn($, 'Speed up the importer', { calls: 6, answer: stuck })
+    expect(seen.toasts).toHaveLength(0)
+
+    await leadTurn($, 'Fix the race in the cache', { calls: 6, failed: 3, answer: stuck })
+    expect(seen.toasts).toHaveLength(1)
+  })
+
+  test('"still broken" twice on the same task shows a suggestion; once does not', async ($, on) => {
+    const seen = engine(on, OPUS)
+    await start($)
+    await leadTurn($, 'Fix the login redirect loop')
+    await leadTurn($, "it's still broken")
+    expect(seen.toasts).toHaveLength(0)
+    await leadTurn($, 'still not working, same error')
+    expect(seen.toasts).toHaveLength(1)
+    expect(seen.logs.some(l => l.includes('Fable is suggested'))).toBe(true)
+  })
+
+  test('a Fable lead is never told to go higher', async ($, on) => {
+    const seen = engine(on, 'claude-fable-5-2')
+    await start($)
+    await leadTurn($, 'Fix the flaky integration tests', { calls: 8, failed: 7 })
+
+    expect(seen.toasts).toHaveLength(0)
+  })
+
+  test('a helper that fails at the top it may use suggests the expert; the button turns it on', async ($, on) => {
+    const seen = engine(on, SONNET)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, WORKER, 'Make the webhook retry queue handle timeouts in webhook/queue.ts')
+    await runHelper($, id, SONNET, { failedTools: 3, answer: 'Tried two fixes.\nHANDOFF: the retry timing races the worker pool' })
+    expect(seen.toasts.some(t => t.includes('Sonnet helper looks stuck'))).toBe(true)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    await ui.press({ key: 'router-expert' })
+    await ui.unmount()
+    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    expect(status.text).toContain('up to Opus (reviewed)')
+  })
+
+  test('one suggestion per task, even after it is dismissed', async ($, on) => {
+    const seen = engine(on, SONNET)
+    await start($)
+    await leadTurn($, 'Fix the flaky integration tests', { calls: 8, failed: 6 })
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await ui.press({ key: 'router-dismiss' })
+    await ui.unmount()
+    await leadTurn($, 'Fix the flaky integration tests', { calls: 8, failed: 6 })
+
+    expect(seen.toasts).toHaveLength(1)
+  })
+})
+
+describe('more pieces', () => {
+  test('the reviewer reads approve and refuse; its stand-in wants a concrete reason', () => {
+    expect(parseJudgement('approve | failed attempts')).toEqual({ isApproved: true, reason: 'failed attempts' })
+    expect(parseJudgement('Refuse: generic reason.')).toEqual({ isApproved: false, reason: 'generic reason' })
+    expect(judgeByRules('it is complex and important').isApproved).toBe(false)
+    expect(judgeByRules('tried twice, tests still fail with a race').isApproved).toBe(true)
+  })
+
+  test('evidence adds up only from real signals', () => {
+    expect(leadEvidence({ toolCalls: 2, toolErrors: 0, retries: 0, answer: 'Stronger model suggested: hard' }).score).toBe(0)
+    expect(leadEvidence({ toolCalls: 6, toolErrors: 0, retries: 0, answer: 'Stronger model suggested: hard' }).score).toBe(1)
+    expect(leadEvidence({ toolCalls: 9, toolErrors: 6, retries: 0, answer: '' }).score).toBe(2)
+    expect(leadEvidence({ toolCalls: 1, toolErrors: 0, retries: 2, answer: '' }).score).toBe(2)
+  })
+
+  test('lessons drop a tier after clean runs and fade when seen once', () => {
+    const one = addLesson([], 'fix the flaky date parser test', 'haiku', 'opus', 'x', 0)
+    let lessons = one
+    for (let i = 0; i < 3; i += 1) lessons = noteCleanRun(lessons, 'flaky date parser test')
+    expect(lessons[0]?.minTier).toBe('sonnet')
+    for (let i = 0; i < 3; i += 1) lessons = noteCleanRun(lessons, 'flaky date parser test')
+    expect(lessons).toHaveLength(0)
+
+    expect(pruneLessons(one, 31 * 24 * 60 * 60 * 1000)).toHaveLength(0)
+    const twice = addLesson(one, 'fix flaky date parser test', 'haiku', 'opus', 'y', 1)
+    expect(pruneLessons(twice, 31 * 24 * 60 * 60 * 1000)).toHaveLength(1)
   })
 })
