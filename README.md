@@ -8,6 +8,8 @@ A Claude Code mod that makes your session's model the **lead agent** and hands s
 
 The lead's prompt cache stays warm, and each helper starts with a small, fresh context instead of the whole conversation.
 
+It works alongside [script-smith](https://github.com/Oscar45397/claude-script-smith), which keeps repetitive work off any model by having Claude write reusable scripts.
+
 Optionally (`/router up opus` or `/router up fable`), a cheaper lead such as Sonnet can hand its hardest part to a stronger **expert** helper, but only with a concrete reason that a reviewer checks.
 
 ## Install
@@ -28,7 +30,7 @@ claude plugin install model-router --marketplace Oscar45397/claude-model-router
 
 In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `Oscar45397/claude-model-router`, then Add plugin.
 
-This repository is private. Installing needs read access to it on GitHub, and a git credential for github.com on your machine (an SSH key, or `gh auth login` then `gh auth setup-git`). The install never prompts for one.
+The repository is public, so installing needs no GitHub account or credentials, only `git` on your machine.
 
 Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks module.
 
@@ -131,3 +133,7 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
 - `tests/router.test.tsx`: run with `claude plugin test .`
+
+## License
+
+MIT. See [LICENSE](LICENSE).

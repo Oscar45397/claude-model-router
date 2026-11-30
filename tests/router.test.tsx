@@ -469,11 +469,11 @@ describe('learning from helpers that struggle', () => {
   })
 
   test('lessons from the old step cap are forgotten', async ($, on) => {
-    const stale = addLesson([], 'Implement part of the vault backup reminder', 'sonnet', 'opus', 'Sonnet ran out of steps', 0)
+    const stale = addLesson([], 'Implement part of the nightly export reminder', 'sonnet', 'opus', 'Sonnet ran out of steps', 0)
     const seen = engine(on, OPUS, 'haiku | one-line edit', { lessons: stale })
     const spawn = spawnFor(seen)
     await start($)
-    await spawn($, WORKER, 'Implement the vault backup reminder settings row')
+    await spawn($, WORKER, 'Implement the nightly export reminder settings row')
     expect(lastSpawn(seen)?.model).toBeUndefined()
     const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
     expect(lessons.text).toContain('No lessons yet')
