@@ -16,6 +16,8 @@ import {
   wordsOf,
 } from '../hooks/learn'
 import { costOf } from '../hooks/pricing'
+import { isFailedResend, pickHelper, samePath, touchOf } from '../hooks/reuse'
+import type { ReuseCandidate } from '../hooks/reuse'
 
 const OPUS = 'claude-opus-5-5'
 const SONNET = 'claude-sonnet-5-5'
@@ -36,6 +38,14 @@ type Seen = {
   logs: string[]
   toasts: string[]
   modelSwitches: string[]
+  /** Messages the router sent to helpers, and whether the engine takes them. */
+  sends: { to: string; text: string }[]
+  isSendRefused: boolean
+  /** Helpers continued with a message. */
+  resumes: string[]
+  /** What each helper step carries besides its 15K cached prompt, and the cache it writes. */
+  stepInput: number
+  cacheWrite: { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number }
 }
 
 const BY_HAND = {
@@ -55,10 +65,15 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
     logs: [],
     toasts: [],
     modelSwitches: [],
+    sends: [],
+    isSendRefused: false,
+    resumes: [],
+    stepInput: 2_000,
+    cacheWrite: {},
   }
   let agents = 0
   mock.store(on)
-  mock.clock(on)
+  clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'router' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.model', () => ({ value: seen.lead }))
@@ -69,6 +84,10 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
   })
   on('agent.offer', () => ({ isOffered: true }))
   on('agent.spawn', (_, e) => {
+    if (e.resume) {
+      seen.resumes.push(e.resume.agentId)
+      return { model: e.model ?? 'claude-haiku-5-5', agentId: e.resume.agentId }
+    }
     seen.spawns.push({ subagentType: e.subagentType, model: e.model, prompt: e.prompt })
     agents += 1
     const own =
@@ -80,6 +99,10 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
             ? OPUS
             : seen.lead
     return { model: e.model ?? own, agentId: `agent-${agents}` }
+  })
+  on('session.send', (_, e) => {
+    seen.sends.push({ to: JSON.stringify(e.to), text: e.text })
+    return seen.isSendRefused ? { isDelivered: false as const, reason: 'nobody by that name' } : { isDelivered: true as const }
   })
   on('prompt.compose', () => ({ sections: [{ id: 'intro', text: 'base prompt', scope: 'shared' }] }))
   on('ui.log', (_, e) => {
@@ -113,10 +136,11 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
       toolUses: [],
       stopReason: 'end_turn',
       usage: {
-        input_tokens: 2_000,
+        input_tokens: seen.stepInput,
         output_tokens: 400,
         cache_read_input_tokens: 15_000,
         cache_creation_input_tokens: 0,
+        ...seen.cacheWrite,
         model: e.model,
       },
     }
@@ -134,6 +158,22 @@ async function start($: Engine): Promise<void> {
 }
 
 let calls = 0
+let clock: ReturnType<typeof mock.clock>
+
+/** The engine continuing a finished helper with a message, as SendMessage does. */
+async function resume($: Engine, agentId: string, lead = OPUS): Promise<void> {
+  await $.agent.spawn({
+    tool_use_id: '',
+    subagentType: QUICK,
+    prompt: 'follow-up message',
+    description: 'follow-up',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: lead,
+    background: true,
+    fork: false,
+    resume: { agentId },
+  })
+}
 
 /** The lead (on `lead`) starts a subagent; resolves the agent's id. */
 async function spawnAs($: Engine, lead: string, subagentType: string, prompt: string): Promise<string> {
@@ -506,7 +546,7 @@ describe('effort', () => {
     expect(seen.stepEfforts).toEqual(['low', 'medium'])
 
     await $.command.run({ command: 'router', args: 'effort lean', ...BY_HAND })
-    const lean = await spawn($, WORKER, 'Add a --quiet flag to cli.ts')
+    const lean = await spawn($, WORKER, 'Add a --quiet flag to server.ts')
     await runHelper($, lean, SONNET, { steps: 1 })
     expect(seen.stepEfforts[2]).toBe('low')
   })
@@ -736,5 +776,167 @@ describe('more pieces', () => {
     expect(pruneLessons(one, 31 * 24 * 60 * 60 * 1000)).toHaveLength(0)
     const twice = addLesson(one, 'fix flaky date parser test', 'haiku', 'opus', 'y', 1)
     expect(pruneLessons(twice, 31 * 24 * 60 * 60 * 1000)).toHaveLength(1)
+  })
+})
+
+describe('follow-ups go to the helper that has the files', () => {
+  test('a follow-up on the same file goes to the finished helper, and teaches nothing', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, id, 'claude-haiku-5-5')
+
+    const passed = await trySpawn($, OPUS, QUICK, 'Rename the sendMail function in src/mail.ts to deliverMail')
+    expect(passed.deny).toContain('passed this brief to the Haiku helper')
+    expect(passed.deny).toContain(id)
+    expect(seen.spawns.length).toBe(1)
+    expect(seen.sends.length).toBe(1)
+    expect(seen.sends[0]?.to).toContain(id)
+    expect(seen.sends[0]?.text).toContain('Rename the sendMail function in src/mail.ts to deliverMail')
+    expect(seen.sends[0]?.text).not.toContain('Changed since')
+    expect(seen.logs.some(l => l.startsWith('↻ Haiku helper reused'))).toBe(true)
+
+    const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
+    expect(lessons.text).toContain('No lessons yet')
+    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    expect(status.text).toContain('1 follow-up passed to a helper')
+  })
+
+  test('the follow-up names files changed since, and the continued run counts its steps afresh', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, id, 'claude-haiku-5-5')
+    await $.tool.call({ tool: 'Edit', file_path: '/repo/src/mail.ts', old_string: 'a', new_string: 'b' })
+
+    await trySpawn($, OPUS, QUICK, 'Rename the sendMail function in src/mail.ts to deliverMail')
+    expect(seen.sends[0]?.text).toContain('Changed since you last saw them: src/mail.ts')
+
+    // Busy until its run ends: a second follow-up in the same message starts a new helper.
+    await spawn($, QUICK, 'Add a JSDoc line to deliverMail in src/mail.ts')
+    expect(seen.spawns.length).toBe(2)
+
+    // 2 steps before and 14 now would pass Haiku's 15-step cap if the runs were counted together.
+    await resume($, id)
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 14 })
+    expect(seen.stepModels.every(m => m === 'claude-haiku-5-5')).toBe(true)
+
+    // Clean again, so it takes the next follow-up too.
+    const again = await trySpawn($, OPUS, QUICK, 'Update the deliverMail call in src/mail.ts to pass a timeout')
+    expect(again.deny).toContain(id)
+  })
+
+  test('a new helper when the file, the tier, the outcome or the size is wrong', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, id, 'claude-haiku-5-5')
+
+    // Another file.
+    await spawn($, QUICK, 'Fix the typo "adress" in src/user.ts')
+    // A task for Sonnet: the Haiku helper is not on its tier.
+    await spawn($, WORKER, 'Add retry handling to sendMail in src/mail.ts')
+    expect(seen.sends.length).toBe(0)
+    expect(seen.spawns.length).toBe(3)
+
+    // A helper that handed its task back.
+    const handed = await spawn($, QUICK, 'Change the SMTP port constant in src/smtp.ts')
+    await runHelper($, handed, 'claude-haiku-5-5', { answer: 'HANDOFF: the port comes from config' })
+    await spawn($, QUICK, 'Fix the comment above the SMTP port in src/smtp.ts')
+    expect(seen.sends.length).toBe(0)
+
+    // A helper whose context grew past the cap.
+    seen.stepInput = 70_000
+    const big = await spawn($, QUICK, 'Fix the typo "lenght" in src/big.ts')
+    await runHelper($, big, 'claude-haiku-5-5')
+    await spawn($, QUICK, 'Fix the typo "widht" in src/big.ts')
+    expect(seen.sends.length).toBe(0)
+  })
+
+  test('the cache sets how long a helper is worth continuing', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const short = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, short, 'claude-haiku-5-5')
+    await clock.advance(5 * 60 * 1000)
+    await spawn($, QUICK, 'Rename the sendMail function in src/mail.ts to deliverMail')
+    expect(seen.sends.length).toBe(0)
+
+    seen.cacheWrite = { ephemeral_1h_input_tokens: 2_000 }
+    const long = await spawn($, QUICK, 'Fix the typo "adress" in src/user.ts')
+    await runHelper($, long, 'claude-haiku-5-5')
+    await clock.advance(20 * 60 * 1000)
+    const passed = await trySpawn($, OPUS, QUICK, 'Rename the getUser function in src/user.ts to fetchUser')
+    expect(passed.deny).toContain(long)
+  })
+
+  test('"it was wrong" goes a tier up; the same brief after a pass-on gets a new helper and no lesson', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, id, 'claude-haiku-5-5')
+    await spawn($, QUICK, 'The typo fix in src/mail.ts was wrong: the helper missed the subject line. Redo it.')
+    expect(seen.sends.length).toBe(0)
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+
+    const other = await spawn($, QUICK, 'Fix the typo "adress" in src/user.ts')
+    await runHelper($, other, 'claude-haiku-5-5')
+    const brief = 'Rename the getUser function in src/user.ts to fetchUser'
+    const passed = await trySpawn($, OPUS, QUICK, brief)
+    expect(passed.deny).toContain(other)
+    await resume($, other)
+    await runHelper($, other, 'claude-haiku-5-5')
+    // The lead wants a fresh helper after all: started on Haiku, and not counted as a failure.
+    await spawn($, QUICK, brief)
+    expect(lastSpawn(seen)?.prompt).toBe(brief)
+    expect(lastSpawn(seen)?.model).toBeUndefined()
+    const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
+    expect(lessons.text).not.toContain('getUser')
+  })
+
+  test('a send the engine refuses starts a new helper instead', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
+    await runHelper($, id, 'claude-haiku-5-5')
+    seen.isSendRefused = true
+    await spawn($, QUICK, 'Rename the sendMail function in src/mail.ts to deliverMail')
+    expect(seen.sends.length).toBe(1)
+    expect(seen.spawns.length).toBe(2)
+  })
+
+  test('pieces: paths, retries, picking', () => {
+    expect(samePath('src/mail.ts', '/repo/src/mail.ts')).toBe(true)
+    expect(samePath('mail.ts', '/repo/src/mail.ts')).toBe(true)
+    expect(samePath('src/mail.ts', '/repo/lib/mail.ts')).toBe(false)
+    expect(touchOf({ tool: 'Read', file_path: '/Repo/Src/A.ts' })).toEqual({ path: '/repo/src/a.ts', isEdit: false })
+    expect(touchOf({ tool: 'Write', file_path: 'b.ts' })?.isEdit).toBe(true)
+    expect(touchOf({ tool: 'Bash', command: 'ls' })).toBeNull()
+
+    expect(isFailedResend('Add a unit test for parseDate in src/date.ts', 'Add a unit test for formatDate in src/date.ts')).toBe(false)
+    expect(isFailedResend('Add a unit test for parseDate in src/date.ts', 'The parseDate test in src/date.ts is still failing')).toBe(true)
+    expect(isFailedResend('Rename getUser to fetchUser in api/users.ts', 'Rename getUser to fetchUser in api/users.ts again')).toBe(true)
+
+    const base: ReuseCandidate = {
+      agentId: 'a',
+      role: 'quick-fix',
+      tier: 'haiku',
+      endedAt: 0,
+      isClean: true,
+      context: 20_000,
+      cacheMs: 5 * 60 * 1000,
+      loaded: new Set(['/repo/src/mail.ts']),
+    }
+    const near: ReuseCandidate = { ...base, agentId: 'b', endedAt: 1_000, loaded: new Set(['/repo/src/mail.ts', '/repo/src/smtp.ts']) }
+    expect(pickHelper([base, near], ['src/mail.ts', 'src/smtp.ts'], 'haiku', 2_000)?.agentId).toBe('b')
+    expect(pickHelper([base], ['src/mail.ts'], 'sonnet', 2_000)).toBeNull()
+    expect(pickHelper([{ ...base, role: 'expert' }], ['src/mail.ts'], 'haiku', 2_000)).toBeNull()
+    expect(pickHelper([base], [], 'haiku', 2_000)).toBeNull()
   })
 })

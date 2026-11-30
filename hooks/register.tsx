@@ -58,9 +58,25 @@ import {
   matchLessons,
   nextTier,
   noteCleanRun,
+  pathsOf,
   pruneLessons,
 } from './learn'
 import { costOf, formatUsd } from './pricing'
+import {
+  DEFAULT_CACHE_MS,
+  cacheMsOf,
+  contextOf,
+  followUpText,
+  hasPath,
+  isFailedResend,
+  isRedo,
+  normalPath,
+  passedOnText,
+  pickHelper,
+  reusedLog,
+  shortPath,
+  touchOf,
+} from './reuse'
 
 const DEFAULT_SETTINGS: RouterSettings = {
   enabled: true,
@@ -74,6 +90,7 @@ const EMPTY_STATS: RouterStats = {
   byTier: { haiku: 0, sonnet: 0, opus: 0, fable: 0 },
   raised: 0,
   refused: 0,
+  reused: 0,
   savedUsd: 0,
 }
 
@@ -84,7 +101,7 @@ const settingsAtom = atom({ plugin: 'model-router', key: 'settings' } as const, 
 })
 const lastAtom = atom({ plugin: 'model-router', key: 'last' } as const, null, { shape: 'last-3' })
 const statsAtom = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, {
-  shape: 'stats-3',
+  shape: 'stats-4',
 })
 const suggestionAtom = atom({ plugin: 'model-router', key: 'suggestion' } as const, null, {
   shape: 'suggestion-1',
@@ -127,6 +144,16 @@ type Dispatch = {
   toolErrors: number
   isLearned: boolean
   endedAt: number | null
+  /** Its last run ended with no struggle, hand-back or error, and no brief since said it was wrong. */
+  isClean: boolean
+  /** Files it has in context: named in its briefs, read or edited (normalised paths). */
+  loaded: Set<string>
+  /** Of those, the ones another loop edited since. */
+  changed: Set<string>
+  /** The context its last step carried. */
+  context: number
+  /** How long its prompt cache lasts, from what its steps wrote. */
+  cacheMs: number
 }
 
 /** The lead's turn in progress: what the "go stronger?" evidence is read from. */
@@ -149,6 +176,12 @@ type Memory = {
   isNextTurnRetry: boolean
   /** Tasks a suggestion was already shown for: one per task. */
   suggested: Set<string>
+  /** Briefs passed on to a helper that had their files loaded: the same brief again starts a new helper. */
+  redirected: Set<string>
+  /** The Agent calls those briefs came in, whose "passed on" answer is not a failed tool call. */
+  passedOn: Set<string>
+  /** A follow-up sent to a finished helper, until its run starts: the brief, and when it had ended. */
+  followUps: Map<string, { brief: string; endedAt: number | null }>
 }
 
 const keyOf = (task: string): string => task.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200)
@@ -316,7 +349,9 @@ function tierCounts(stats: RouterStats, joiner: string): string {
 }
 
 function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | null): string {
-  const parts = [`Helpers: ${tierCounts(stats, ' · ')}`, `est. saved ${formatUsd(stats.savedUsd)}`]
+  const parts = [`Helpers: ${tierCounts(stats, ' · ')}`]
+  if (stats.reused > 0) parts.push(`${stats.reused} reused`)
+  parts.push(`est. saved ${formatUsd(stats.savedUsd)}`)
   if (lessonCount > 0) parts.push(`${lessonCount} learned`)
   if (last && last.outcome !== 'sent') parts.push(`last: ${LABEL[last.tier]} ${last.reason}`)
   return parts.join(' · ')
@@ -331,7 +366,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
     `General-purpose subagents routed: ${
       settings.routeGeneral ? `on (${settings.classifier === 'ai' ? 'Haiku sorts them' : 'keyword rules'})` : 'off'
     }`,
-    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused · est. saved ${formatUsd(stats.savedUsd)}`,
+    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.reused} follow-up${stats.reused === 1 ? '' : 's'} passed to a helper that had the files loaded, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused · est. saved ${formatUsd(stats.savedUsd)}`,
     `The lead (your session's model) hands small work to ${QUICK_FIX_TYPE} (Haiku) and routine work to ${WORKER_TYPE} (Sonnet)${
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
@@ -341,7 +376,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
 
 function lessonsText(lessons: readonly RouterLesson[]): string {
   if (lessons.length === 0) {
-    return 'No lessons yet. The router learns when a helper runs long, fails tool calls, hands a task back, or the lead sends the same task again.'
+    return 'No lessons yet. The router learns when a helper runs long, fails tool calls, hands a task back, or the lead sends the same task again or says the work was wrong.'
   }
   const rows = lessons
     .slice(0, 20)
@@ -359,6 +394,9 @@ export const register: Register = on => {
     previousLead: null,
     isNextTurnRetry: false,
     suggested: new Set(),
+    redirected: new Set(),
+    passedOn: new Set(),
+    followUps: new Map(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -438,9 +476,21 @@ export const register: Register = on => {
 
   // Every subagent the lead starts passes here: pick its model, then watch it.
   on('agent.spawn', async ($, e, next) => {
+    // A helper continued with a message (the router's follow-up, or the lead's own SendMessage) starts a new run.
+    if (e.resume) {
+      const resumed = e.resume.agentId
+      const result = await next(e)
+      const d = memory.dispatches.get(resumed)
+      const followUp = memory.followUps.get(resumed)
+      memory.followUps.delete(resumed)
+      if (d && result.deny === undefined) startRun(d, followUp?.brief ?? e.prompt)
+      else if (d && followUp) d.endedAt = followUp.endedAt
+      return result
+    }
+
     const settings = await read($, settingsAtom)
     const isFromLead = e.parentAgentId === undefined && !e.fork && e.isTeammate !== true
-    if (!settings.enabled || !isFromLead || e.workflow || e.resume) return next(e)
+    if (!settings.enabled || !isFromLead || e.workflow) return next(e)
 
     const parentTier = tierOf(e.parentModel) ?? tierOf(await $.session.model())
     const isGeneral = e.subagentType === 'general-purpose' && e.model === undefined && settings.routeGeneral
@@ -500,12 +550,23 @@ export const register: Register = on => {
       if (!start) return next(e)
       tier = start
 
-      // The same task sent again after a helper finished it: that helper did not do the job.
+      // The same task sent again after a helper finished it, or a brief saying its work was wrong:
+      // that helper did not do the job. A brief that only overlaps is a follow-up, not a failure,
+      // and so is one the router passed on before and the lead sent again for a fresh helper.
       const now = await $.clock.now()
-      const earlier = [...memory.dispatches.values()]
-        .filter(d => d.endedAt !== null && now - d.endedAt < RESEND_WINDOW_MS && isSameTask(d.task, e.prompt))
-        .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
+      const isPassedBefore = memory.redirected.has(keyOf(e.prompt))
+      const earlier = isPassedBefore
+        ? undefined
+        : [...memory.dispatches.values()]
+            .filter(
+              d =>
+                d.endedAt !== null &&
+                now - d.endedAt < RESEND_WINDOW_MS &&
+                (d.isClean ? isFailedResend(d.task, e.prompt) : isSameTask(d.task, e.prompt)),
+            )
+            .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
       if (earlier) {
+        earlier.isClean = false
         const minTier = nextTier(earlier.struggled ?? earlier.tier)
         if (!earlier.isLearned) {
           earlier.isLearned = true
@@ -534,6 +595,20 @@ export const register: Register = on => {
       }
       // A cheap helper never goes above the lead on the lead's say-so alone: that is the expert's job.
       tier = lower(tier, isLiftedByLesson ? ceiling : parentTier)
+
+      // A follow-up on files a finished helper still has loaded goes to that helper, on the same tier.
+      if (memory.isBackground && !isPassedBefore && !isRedo(e.prompt)) {
+        const pick = pickHelper(memory.dispatches.values(), pathsOf(e.prompt), tier, now)
+        const d = pick ? memory.dispatches.get(pick.agentId) : undefined
+        if (pick && d && (await passOn($, memory, d, e.prompt, pick.files))) {
+          memory.redirected.add(keyOf(e.prompt))
+          memory.passedOn.add(e.tool_use_id)
+          await update($, statsAtom, s => ({ ...s, reused: s.reused + 1 }))
+          await noteLast($, e.description, d.tier, 'reused', `has ${pick.files.map(shortPath).slice(0, 2).join(', ')} loaded`)
+          $.ui.log(reusedLog(d.tier, e.description, pick.files))
+          return { deny: passedOnText(d.tier, d.agentId, pick.files) }
+        }
+      }
     }
 
     const wouldRun = tierOf(e.model) ?? (role === 'general' ? parentTier : REGISTERED_TIER[role])
@@ -556,6 +631,11 @@ export const register: Register = on => {
       toolErrors: 0,
       isLearned: false,
       endedAt: null,
+      isClean: false,
+      loaded: new Set(pathsOf(e.prompt).map(normalPath)),
+      changed: new Set(),
+      context: 0,
+      cacheMs: DEFAULT_CACHE_MS,
     })
     await update($, statsAtom, s => ({
       ...s,
@@ -596,6 +676,8 @@ export const register: Register = on => {
 
     const usage = result.usage
     if (usage) {
+      d.context = contextOf(usage)
+      d.cacheMs = cacheMsOf(usage) ?? d.cacheMs
       const saved = costOf(usage, d.parentModel) - costOf(usage, usage.model)
       if (saved !== 0) await update($, statsAtom, s => ({ ...s, savedUsd: s.savedUsd + saved }))
     }
@@ -605,7 +687,10 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
-    const isError = ran.deny === undefined && ran.isError === true
+    // A brief the router passed on to a helper answers as an error, but nothing failed.
+    const isPassedOn = e.tool === 'Agent' && memory.passedOn.delete(e.tool_use_id)
+    const isError = ran.deny === undefined && ran.isError === true && !isPassedOn
+    noteFile(memory, e, ran.deny === undefined && ran.isError !== true)
     if (e.agentId === undefined) {
       if (memory.lead) {
         memory.lead.toolCalls += 1
@@ -787,6 +872,7 @@ async function afterHelperRun(
   if (handoff) signals.push(`${LABEL[d.tier]} handed it back: ${clip(handoff, 50)}`)
   if (isError) signals.push(`${LABEL[d.tier]} hit an error`)
   if (d.toolErrors >= STRUGGLE_ERRORS) signals.push(`${d.toolErrors} failed tool calls on ${LABEL[d.tier]}`)
+  d.isClean = signals.length === 0 && d.struggled === null
 
   if (signals.length === 0) {
     // A lifted task that ran cleanly and quickly counts toward lowering its lesson.
@@ -817,5 +903,55 @@ async function afterHelperRun(
       task: d.task,
       evidence: hits >= 2 ? [...signals, 'it failed at this before'] : signals,
     })
+  }
+}
+
+/** A helper continued with a new message starts a run of its own: fresh counts, the new brief. */
+function startRun(d: Dispatch, brief: string): void {
+  if (brief.trim()) {
+    d.task = brief
+    for (const p of pathsOf(brief)) d.loaded.add(normalPath(p))
+  }
+  d.steps = 0
+  d.toolErrors = 0
+  d.isLearned = false
+  d.isClean = false
+  d.endedAt = null
+  d.changed.clear()
+}
+
+/** Sends a follow-up to a finished helper; resolves whether it was delivered. */
+async function passOn(
+  $: EngineInterface,
+  memory: Memory,
+  d: Dispatch,
+  brief: string,
+  files: readonly string[],
+): Promise<boolean> {
+  const endedAt = d.endedAt
+  const changed = [...d.changed]
+  // Busy from now, so a second follow-up in the same message does not go to it too.
+  d.endedAt = null
+  memory.followUps.set(d.agentId, { brief, endedAt })
+  try {
+    const sent = await $.session.send({ to: { agentId: d.agentId }, text: followUpText(brief, files, changed) })
+    if (sent.isDelivered) return true
+    $.ui.log(`model-router: could not pass a follow-up to ${d.agentId} (${sent.reason})`, { to: 'debug' })
+  } catch (error) {
+    $.ui.log(`model-router: could not pass a follow-up to ${d.agentId} (${String(error)})`, { to: 'debug' })
+  }
+  d.endedAt = endedAt
+  memory.followUps.delete(d.agentId)
+  return false
+}
+
+/** Which files each helper has loaded, and which of those someone else has edited since. */
+function noteFile(memory: Memory, e: { tool: string; agentId?: string }, isDone: boolean): void {
+  const touch = isDone ? touchOf(e as { tool: string } & Record<string, unknown>) : null
+  if (!touch) return
+  if (e.agentId !== undefined) memory.dispatches.get(e.agentId)?.loaded.add(touch.path)
+  if (!touch.isEdit) return
+  for (const d of memory.dispatches.values()) {
+    if (d.agentId !== e.agentId && hasPath(d.loaded, touch.path)) d.changed.add(touch.path)
   }
 }

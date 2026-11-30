@@ -176,7 +176,8 @@ Start every expert brief with the line "Why expert: <what you tried and what spe
     parts.push(`Write each brief so it stands alone: the exact files, what to change, and how to check it.
 Do it yourself instead when the change is quicker to make than to describe, when it touches lines you are editing right now, or when it depends on judgment from this conversation.
 Leave the Agent tool's model and effort unset for these helpers: the router picks both.
-Before you tell the user something is done, check the helper's report, and the diff when it matters. A report that ends with a HANDOFF line means the helper could not finish: do it yourself or send it to a stronger helper.`)
+Before you tell the user something is done, check the helper's report, and the diff when it matters. A report that ends with a HANDOFF line means the helper could not finish: do it yourself or send it to a stronger helper.
+A follow-up on files a helper just worked on may be passed to that helper instead of a new one, since it still has them loaded: the Agent call then says so, and the report comes back as usual. When you send work again because a helper got it wrong, say so in the brief, so it goes to a stronger helper instead.`)
   }
   if (canAskStronger) {
     parts.push(`If, after a real attempt, part of the work is beyond what you can do reliably, say what you tried and what specifically is beyond you, and end your message with the line "Stronger model suggested: <that reason>". The user then sees a suggestion to move up a model. Being more capable is not a reason on its own: most tasks do not need a stronger model, so only do this when you have tried and are stuck.`)

@@ -20,7 +20,7 @@ export type RouterSettings = {
   effort: EffortPreset
 }
 
-export type HelperOutcome = 'sent' | 'raised' | 'escalated' | 'handed-back' | 'struggled' | 'refused'
+export type HelperOutcome = 'sent' | 'raised' | 'escalated' | 'handed-back' | 'struggled' | 'refused' | 'reused'
 
 /** The helper the router touched last, for the band above the prompt. */
 export type RouterLast = {
@@ -38,6 +38,8 @@ export type RouterStats = {
   raised: number
   /** Expert runs the reviewer refused for want of a concrete reason. */
   refused: number
+  /** Follow-ups passed to a finished helper that had their files loaded, instead of a new helper. */
+  reused: number
   /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they cost. */
   savedUsd: number
 }

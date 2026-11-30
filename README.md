@@ -50,9 +50,24 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
   - runs long (15 steps on Haiku, 35 on Sonnet), and the next tier takes over mid-run
   - hands the task back with `HANDOFF:`
   - has 3 or more failed tool calls
-  - gets the same task again from the lead after it finished (the same edit to a different file does not count)
+  - gets the same brief again from the lead after it finished, or a brief saying its work was wrong ("redo", "still failing", "the helper missed…"). A follow-up that only touches the same files does not count, and neither does the same edit to a different file.
 
   Each struggle becomes a lesson, and similar tasks later start on the next tier up.
+
+### Follow-ups go to the helper that has the files
+
+When the lead starts a new helper for work on files a finished helper just handled, the router sends the brief to that helper instead (a SendMessage from the mod). The helper still has those files loaded, so it skips re-reading them and remembers what it just changed. If the lead or another helper edited one of those files since, the message names it so the helper reads it again.
+
+The router only does this when it is cheaper than a fresh helper:
+
+- the helper finished cleanly (no long run, hand-back or failed tool calls), and no brief since said its work was wrong
+- it runs on the same model the new brief would get: a pricier helper costs more than a fresh cheap one, and a cheaper one may not manage the task
+- its prompt cache is still warm (within 80% of the cache lifetime its own requests show: about 4 minutes for a 5-minute cache, 48 for a 1-hour one)
+- its context is small enough that resending it beats starting over: under 60K tokens on Haiku (whose price rises past 100K), 80K on the others
+- helpers run in the background, so its report comes back as usual
+- never the expert, whose every run needs the reviewer
+
+The lead's Agent call then answers that the brief was passed on. The Agent call shows as an error row, but nothing failed. If the lead sends the same brief again, it gets a fresh helper, and that does not count as a failure either.
 
 ### Keeping upgrades earned
 
@@ -96,6 +111,7 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/register.tsx`: the hooks (system prompt, subagent spawns, steps, tool calls, the band, `/router`)
 - `hooks/helpers.ts`: the helper definitions and the delegation instructions
 - `hooks/learn.ts`: lessons, task matching, struggle thresholds, evidence for suggestions
+- `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
 - `tests/router.test.tsx`: run with `claude plugin test .`
