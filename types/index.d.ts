@@ -51,7 +51,7 @@ export type RouterLesson = {
   /** The tier that did not manage it. */
   struggled: RouterTier
   minTier: RouterTier
-  /** What gave it away: ran out of steps, handed back, failed tool calls, sent again. */
+  /** What gave it away: stuck, handed back, an error, sent again. */
   why: string
   /** How many times this was learned. */
   hits: number

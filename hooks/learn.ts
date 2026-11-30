@@ -1,5 +1,6 @@
 import type { RouterLesson, RouterTier } from '../types'
 import { TIERS, rank } from './classify'
+import type { Struggle } from './struggle'
 
 /** How many lessons are kept; the oldest go first. */
 export const MAX_LESSONS = 100
@@ -9,9 +10,6 @@ export const FLOOR_SIMILARITY = 0.4
 
 /** How alike a lesson must be to be shown to the classifier as a hint. */
 export const HINT_SIMILARITY = 0.15
-
-/** Failed tool calls in one helper run that count as struggling. */
-export const STRUGGLE_ERRORS = 3
 
 /** How alike two briefs must be for the second to count as the same task sent again. */
 export const RESEND_SIMILARITY = 0.6
@@ -27,9 +25,6 @@ export const LESSON_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** Times a lesson must be learned before it may lift a helper above the lead's model. */
 export const HITS_ABOVE_LEAD = 2
-
-/** Failed tool calls a helper also needs before running long lifts it above the lead's model. */
-export const ERRORS_ABOVE_LEAD = 3
 
 /** Evidence points a "go stronger?" suggestion needs. */
 export const SUGGEST_SCORE = 2
@@ -47,12 +42,15 @@ export const RETRY =
 /** The line the lead ends a message with when, after a real attempt, part of the work is beyond it. */
 export const STRONGER = /^\s*Stronger model suggested:\s*(.+)$/im
 
-/** Steps a helper on each tier gets before the next tier up takes over. */
-export const STEP_CAP: Record<RouterTier, number> = {
-  haiku: 15,
-  sonnet: 35,
-  opus: Number.POSITIVE_INFINITY,
-  fable: Number.POSITIVE_INFINITY,
+/**
+ * Steps within which a run counts as quick, for bringing a lesson back down.
+ * Only ever a reason to lower a tier: no number of steps raises one.
+ */
+export const QUICK_RUN_STEPS: Record<RouterTier, number> = {
+  haiku: 5,
+  sonnet: 12,
+  opus: 10,
+  fable: 10,
 }
 
 const STOP = new Set(
@@ -198,7 +196,8 @@ export function pruneLessons(lessons: readonly RouterLesson[], now: number): Rou
 
 export type LeadTurnFacts = {
   toolCalls: number
-  toolErrors: number
+  /** Whether its actions show it stuck (see struggle.ts); never how many there were. */
+  stuck: Struggle | null
   /** How many times the person said the same task still did not work. */
   retries: number
   answer: string
@@ -212,12 +211,9 @@ export type LeadTurnFacts = {
 export function leadEvidence(t: LeadTurnFacts): { score: number; evidence: string[] } {
   let score = 0
   const evidence: string[] = []
-  if (t.toolErrors >= 6) {
-    score += 2
-    evidence.push(`${t.toolErrors} failed tool calls`)
-  } else if (t.toolErrors >= 3) {
-    score += 1
-    evidence.push(`${t.toolErrors} failed tool calls`)
+  if (t.stuck) {
+    score += t.stuck.isStark ? 2 : 1
+    evidence.push(t.stuck.reason)
   }
   if (t.retries >= 2) {
     score += 2

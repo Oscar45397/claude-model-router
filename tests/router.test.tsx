@@ -17,6 +17,7 @@ import {
 } from '../hooks/learn'
 import { costOf } from '../hooks/pricing'
 import { isFailedResend, pickHelper, samePath, touchOf } from '../hooks/reuse'
+import { actionOf, commandKey, errorSignature, newActionLog, noteAction, struggleOf } from '../hooks/struggle'
 import type { ReuseCandidate } from '../hooks/reuse'
 
 const OPUS = 'claude-opus-5-5'
@@ -54,7 +55,7 @@ const BY_HAND = {
 } as const
 
 /** Hooks beneath the mod that stand for the engine. */
-function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
+function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Record<string, unknown> = {}): Seen {
   const seen: Seen = {
     lead,
     reply,
@@ -72,7 +73,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
     cacheWrite: {},
   }
   let agents = 0
-  mock.store(on)
+  mock.store(on, stored)
   clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'router' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -145,9 +146,15 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit'): Seen {
       },
     }
   })
-  on('tool.call', (_, e) =>
-    JSON.stringify(e).includes('fail') ? { result: {}, isError: true as const } : { result: {} },
-  )
+  on('tool.call', (_, e) => {
+    const call = JSON.stringify(e)
+    if (call.includes('guarded')) {
+      const text = 'This agent is isolated in the worktree /w, but this command is too complex to verify'
+      return { result: text, text, isError: true as const }
+    }
+    if (call.includes('lookup-missing')) return { result: 'Exit code 2', text: 'Exit code 2', isError: true as const, isReadOnly: true as const }
+    return call.includes('fail') ? { result: 'error: build failed', text: 'error: build failed', isError: true as const } : { result: {} }
+  })
   on('turn.complete', (_, e) => ({ text: e.answer }))
 
   return seen
@@ -209,18 +216,34 @@ async function trySpawn($: Engine, lead: string, subagentType: string, prompt: s
 
 let turns = 0
 
-/** Runs one helper's loop: `steps` requests, `failedTools` failing tool calls, then its report. */
+/**
+ * Runs one helper's loop: `steps` requests, `failedTools` failing tool calls,
+ * then its report. `failedFirst` fail before the first step, `failedAfter`
+ * after that many steps; `calls(index)` makes a step's own tool calls.
+ */
 async function runHelper(
   $: Engine,
   agentId: string,
   model: string,
-  { steps = 2, failedTools = 0, failedFirst = 0, answer = 'Fixed README.md line 3.' } = {},
+  {
+    steps = 2,
+    failedTools = 0,
+    failedFirst = 0,
+    failedAfter = 0,
+    failedMid = 0,
+    calls = (_index: number): Record<string, unknown>[] => [],
+    answer = 'Fixed README.md line 3.',
+  } = {},
 ): Promise<void> {
   turns += 1
   const turnId = `t-${turns}`
   await $.turn.start({ text: 'brief', turnId, agentId })
   for (let i = 0; i < failedFirst; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test fail', agentId })
   for (let index = 0; index < steps; index += 1) {
+    if (index === failedAfter) {
+      for (let i = 0; i < failedMid; i += 1) await $.tool.call({ tool: 'Bash', command: 'npm test fail', agentId })
+    }
+    for (const call of calls(index)) await $.tool.call({ tool: 'Bash', ...call, agentId } as Parameters<Engine['tool']['call']>[0])
     const stream = $.turn.step({ turnId, index, model, messageCount: 2, agentId })
     for await (const _ of stream) {
       // the stand-in yields no chunks
@@ -364,15 +387,16 @@ describe('picking a helper model', () => {
 })
 
 describe('learning from helpers that struggle', () => {
-  test('a Haiku helper that runs long hands over to Sonnet, and similar tasks start on Sonnet', async ($, on) => {
+  test('a Haiku helper that is stuck hands over to Sonnet, and similar tasks start on Sonnet', async ($, on) => {
     const seen = engine(on)
     const spawn = spawnFor(seen)
     await start($)
     const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
-    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
 
-    expect(seen.stepModels.slice(0, 15).every(m => m === 'claude-haiku-5-5')).toBe(true)
-    expect(seen.stepModels.slice(15)).toEqual(['sonnet', 'sonnet'])
+    expect(seen.stepModels.slice(0, 4).every(m => m === 'claude-haiku-5-5')).toBe(true)
+    expect(seen.stepModels.slice(4)).toEqual(['sonnet', 'sonnet'])
+    expect(seen.logs.some(l => l.includes('Haiku helper is stuck') && l.includes('`npm test fail` failed 3 times'))).toBe(true)
     expect(seen.logs.some(l => l.includes('learned') && l.includes('Sonnet'))).toBe(true)
 
     await spawn($, QUICK, 'The date parser test in src/utils/date.test.ts is flaky again')
@@ -380,6 +404,79 @@ describe('learning from helpers that struggle', () => {
     // An unrelated small fix still goes to Haiku.
     await spawn($, QUICK, 'Fix the typo in the navbar title in Header.tsx')
     expect(lastSpawn(seen)?.model).toBeUndefined()
+  })
+
+  test('a long run that keeps working is never taken over and teaches nothing', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    // Shaped like two real helper runs: 65 steps, the worktree guard refusing four commands, two lookups
+    // that found nothing, an edit script that crashed once and a sed that failed once.
+    const odd: Record<number, Record<string, unknown>> = {
+      3: { command: 'cd /repo && git status guarded' },
+      5: { command: 'grep -rn lookup-missing App' },
+      15: { command: 'python3 - <<EOF guarded' },
+      17: { command: 'python3 edit1.py fail' },
+      22: { command: 'python3 - <<EOF guarded' },
+      27: { command: 'cat > x.swift guarded' },
+      40: { command: 'ls lookup-missing' },
+      63: { command: "sed -i 's/a/b/' e2e.mjs fail" },
+    }
+    const id = await spawn($, WORKER, 'Implement the browser lookup across the core package, the app and the extension')
+    await runHelper($, id, SONNET, {
+      steps: 65,
+      calls: index => [
+        { tool: 'Edit', file_path: `/repo/src/part${index % 9}.swift`, old_string: 'a', new_string: 'b' },
+        { command: 'swift build' },
+        ...(odd[index] ? [odd[index]] : []),
+      ],
+    })
+
+    expect(seen.stepModels.every(m => m === SONNET)).toBe(true)
+    expect(seen.logs.some(l => l.includes('takes over'))).toBe(false)
+    const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
+    expect(lessons.text).toContain('No lessons yet')
+  })
+
+  test('most actions failing counts as stuck even when each failure differs', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, WORKER, 'Port the importer in import/csv.ts to the streaming parser')
+    await runHelper($, id, SONNET, {
+      steps: 8,
+      calls: index => (index < 5 ? [{ command: `node try${index}.js fail` }] : []),
+    })
+    expect(seen.stepModels.slice(5)).toEqual(['opus', 'opus', 'opus'])
+    expect(seen.logs.some(l => l.includes('5 of its last 5 actions failed'))).toBe(true)
+  })
+
+  test('a build that fails then passes is progress, not a struggle', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, WORKER, 'Add the export button to export/ui.ts')
+    await runHelper($, id, SONNET, {
+      steps: 12,
+      // Fails twice, passes, then fails twice more on a new error: never three in a row the same way.
+      calls: index => [
+        { tool: 'Edit', file_path: '/repo/export/ui.ts', old_string: 'a', new_string: 'b' },
+        // The stand-in fails a call whose input says "fail"; the description is not part of the command.
+        { command: 'npm test', ...([1, 2, 5, 6].includes(index) ? { description: 'run the tests (fail)' } : {}) },
+      ],
+    })
+    expect(seen.stepModels.every(m => m === SONNET)).toBe(true)
+  })
+
+  test('lessons from the old step cap are forgotten', async ($, on) => {
+    const stale = addLesson([], 'Implement part of the vault backup reminder', 'sonnet', 'opus', 'Sonnet ran out of steps', 0)
+    const seen = engine(on, OPUS, 'haiku | one-line edit', { lessons: stale })
+    const spawn = spawnFor(seen)
+    await start($)
+    await spawn($, WORKER, 'Implement the vault backup reminder settings row')
+    expect(lastSpawn(seen)?.model).toBeUndefined()
+    const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
+    expect(lessons.text).toContain('No lessons yet')
   })
 
   test('a helper that hands the task back teaches the next tier', async ($, on) => {
@@ -402,7 +499,7 @@ describe('learning from helpers that struggle', () => {
     await start($)
     const id = await spawn($, WORKER, 'Make the webhook retry queue handle timeouts in webhook/queue.ts')
     await runHelper($, id, SONNET, { failedTools: 4 })
-    expect(seen.logs.some(l => l.includes('4 failed tool calls on Sonnet'))).toBe(true)
+    expect(seen.logs.some(l => l.includes('Sonnet got stuck: `npm test fail` failed 4 times'))).toBe(true)
 
     await spawn($, WORKER, 'Handle timeouts in the webhook retry queue (webhook/queue.ts)')
     expect(lastSpawn(seen)?.model).toBe('opus')
@@ -440,7 +537,7 @@ describe('learning from helpers that struggle', () => {
     const spawn = spawnFor(seen)
     await start($)
     const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
-    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
 
     // A similar task on another file: not the same task sent again, but the lesson applies.
     await start($)
@@ -556,10 +653,10 @@ describe('effort', () => {
     const spawn = spawnFor(seen)
     await start($)
     const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
-    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
 
-    expect(seen.stepEfforts.slice(0, 15).every(x => x === 'low')).toBe(true)
-    expect(seen.stepEfforts.slice(15)).toEqual(['medium', 'medium'])
+    expect(seen.stepEfforts.slice(0, 4).every(x => x === 'low')).toBe(true)
+    expect(seen.stepEfforts.slice(4)).toEqual(['medium', 'medium'])
   })
 })
 
@@ -643,20 +740,25 @@ describe('keeping upgrades earned', () => {
     expect(lastSpawn(seen)?.model).toBe('opus')
   })
 
-  test('running long lifts a helper above the lead only with failed tool calls behind it', async ($, on) => {
+  test('a helper on the lead model goes above it only when plainly stuck, never for running long', async ($, on) => {
     const seen = engine(on, SONNET)
     const spawn = spawnFor(seen)
     await start($)
     await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
 
     const calm = await spawn($, WORKER, 'Write tests for the CSV exporter in export/csv.ts')
-    await runHelper($, calm, SONNET, { steps: 37 })
+    await runHelper($, calm, SONNET, { steps: 80 })
+    expect(seen.stepModels.every(m => m === SONNET)).toBe(true)
+
+    // Three of the same failure earns the lead's tier, which it already has.
+    const stuck = await spawn($, WORKER, 'Write tests for the HTML exporter in export/html.ts')
+    await runHelper($, stuck, SONNET, { steps: 4, failedAfter: 2, failedMid: 3 })
     expect(seen.stepModels.every(m => m === SONNET)).toBe(true)
 
     seen.stepModels.length = 0
     const failing = await spawn($, WORKER, 'Write tests for the PDF exporter in export/pdf.ts')
-    await runHelper($, failing, SONNET, { steps: 37, failedFirst: 3 })
-    expect(seen.stepModels.slice(35)).toEqual(['opus', 'opus'])
+    await runHelper($, failing, SONNET, { steps: 4, failedAfter: 2, failedMid: 4 })
+    expect(seen.stepModels).toEqual([SONNET, SONNET, 'opus', 'opus'])
   })
 
   test('clean runs bring a lesson back down so the cheap model gets another go', async ($, on) => {
@@ -664,7 +766,7 @@ describe('keeping upgrades earned', () => {
     const spawn = spawnFor(seen)
     await start($)
     const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
-    await runHelper($, id, 'claude-haiku-5-5', { steps: 17 })
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
 
     for (const file of ['a.test.ts', 'b.test.ts', 'c.test.ts']) {
       const lifted = await spawn($, QUICK, `Fix the flaky date parser test in ${file}`)
@@ -684,7 +786,7 @@ describe('suggesting a stronger model', () => {
     expect(seen.toasts.some(t => t.includes('looks stuck'))).toBe(true)
 
     const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
-    expect(await ui.find({ type: 'Text', text: /Sonnet looks stuck.*6 failed tool calls/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Sonnet looks stuck.*failed 6 times/ })).toBeDefined()
     await ui.press({ key: 'router-switch' })
     expect(seen.modelSwitches).toEqual(['opus'])
     expect(await ui.find({ type: 'Text', text: /looks stuck/ })).toBeUndefined()
@@ -759,10 +861,13 @@ describe('more pieces', () => {
   })
 
   test('evidence adds up only from real signals', () => {
-    expect(leadEvidence({ toolCalls: 2, toolErrors: 0, retries: 0, answer: 'Stronger model suggested: hard' }).score).toBe(0)
-    expect(leadEvidence({ toolCalls: 6, toolErrors: 0, retries: 0, answer: 'Stronger model suggested: hard' }).score).toBe(1)
-    expect(leadEvidence({ toolCalls: 9, toolErrors: 6, retries: 0, answer: '' }).score).toBe(2)
-    expect(leadEvidence({ toolCalls: 1, toolErrors: 0, retries: 2, answer: '' }).score).toBe(2)
+    const said = 'Stronger model suggested: hard'
+    expect(leadEvidence({ toolCalls: 2, stuck: null, retries: 0, answer: said }).score).toBe(0)
+    expect(leadEvidence({ toolCalls: 6, stuck: null, retries: 0, answer: said }).score).toBe(1)
+    expect(leadEvidence({ toolCalls: 90, stuck: null, retries: 0, answer: '' }).score).toBe(0)
+    expect(leadEvidence({ toolCalls: 9, stuck: { reason: '`npm test` failed 3 times the same way', isStark: false }, retries: 0, answer: '' }).score).toBe(1)
+    expect(leadEvidence({ toolCalls: 9, stuck: { reason: '`npm test` failed 6 times the same way', isStark: true }, retries: 0, answer: '' }).score).toBe(2)
+    expect(leadEvidence({ toolCalls: 1, stuck: null, retries: 2, answer: '' }).score).toBe(2)
   })
 
   test('lessons drop a tier after clean runs and fade when seen once', () => {
@@ -803,12 +908,12 @@ describe('follow-ups go to the helper that has the files', () => {
     expect(status.text).toContain('1 follow-up passed to a helper')
   })
 
-  test('the follow-up names files changed since, and the continued run counts its steps afresh', async ($, on) => {
+  test('the follow-up names files changed since, and the continued run is judged afresh', async ($, on) => {
     const seen = engine(on)
     const spawn = spawnFor(seen)
     await start($)
     const id = await spawn($, QUICK, 'Fix the typo "recieve" in src/mail.ts')
-    await runHelper($, id, 'claude-haiku-5-5')
+    await runHelper($, id, 'claude-haiku-5-5', { failedTools: 2 })
     await $.tool.call({ tool: 'Edit', file_path: '/repo/src/mail.ts', old_string: 'a', new_string: 'b' })
 
     await trySpawn($, OPUS, QUICK, 'Rename the sendMail function in src/mail.ts to deliverMail')
@@ -818,9 +923,9 @@ describe('follow-ups go to the helper that has the files', () => {
     await spawn($, QUICK, 'Add a JSDoc line to deliverMail in src/mail.ts')
     expect(seen.spawns.length).toBe(2)
 
-    // 2 steps before and 14 now would pass Haiku's 15-step cap if the runs were counted together.
+    // Two failures before and one now would be stuck if the runs were counted together.
     await resume($, id)
-    await runHelper($, id, 'claude-haiku-5-5', { steps: 14 })
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 3, failedFirst: 1 })
     expect(seen.stepModels.every(m => m === 'claude-haiku-5-5')).toBe(true)
 
     // Clean again, so it takes the next follow-up too.
@@ -938,5 +1043,58 @@ describe('follow-ups go to the helper that has the files', () => {
     expect(pickHelper([base], ['src/mail.ts'], 'sonnet', 2_000)).toBeNull()
     expect(pickHelper([{ ...base, role: 'expert' }], ['src/mail.ts'], 'haiku', 2_000)).toBeNull()
     expect(pickHelper([base], [], 'haiku', 2_000)).toBeNull()
+  })
+})
+
+describe('stuck, not busy', () => {
+  const bash = (command: string, ran: Record<string, unknown> = {}) =>
+    actionOf({ tool: 'Bash', command }, { result: {}, ...ran })
+  const failed = (text: string) => ({ isError: true as const, result: text, text })
+
+  test('only actions that change or run something are judged, and refusals never count', () => {
+    expect(actionOf({ tool: 'Read', file_path: '/a.ts' }, failed('File does not exist.'))).toBeNull()
+    expect(bash('grep -rn foo App', { ...failed('Exit code 2'), isReadOnly: true })).toBeNull()
+    expect(bash('cd /repo && git status', failed('This agent is isolated in the worktree /w, but this command changes directory'))).toBeNull()
+    expect(bash('sleep 120; tail x', failed('<tool_use_error>Blocked: sleep 120 followed by: tail x'))).toBeNull()
+    expect(actionOf({ tool: 'Edit', file_path: '/a.ts' }, failed('File has not been read yet. Read it first before writing to it.'))).toBeNull()
+    expect(actionOf({ tool: 'mcp__ccd_turn__update_plan' }, failed('nope'))).toBeNull()
+
+    expect(bash('swift build', failed('error: cannot find X in scope'))?.isFailure).toBe(true)
+    expect(actionOf({ tool: 'Edit', file_path: '/a.ts' }, failed('String to replace not found in file.'))?.isFailure).toBe(true)
+    expect(bash('swift build')?.isFailure).toBe(false)
+  })
+
+  test('the same command matches through cd, env and output plumbing', () => {
+    expect(commandKey('cd /repo && TMPDIR=/t swift test --package-path P 2>&1 | tail -8')).toBe('swift test --package-path')
+    expect(commandKey('swift test --package-path P > out.txt')).toBe('swift test --package-path')
+    expect(errorSignature('Exit code 1\nfoo.swift:33:5: error: missing return')).toBe(errorSignature('Exit code 1\nfoo.swift:41:9: error: missing return'))
+    expect(errorSignature('a.swift:1: error: missing return')).not.toBe(errorSignature('a.swift:1: error: cannot find X'))
+  })
+
+  test('stuck means the same failure again and again, or most actions failing; never many steps', () => {
+    const log = newActionLog()
+    for (let i = 0; i < 200; i += 1) noteAction(log, bash(i % 2 ? 'swift build' : 'npm test')!)
+    expect(struggleOf(log)).toBeNull()
+
+    // Fixing one compile error after another: each build fails differently, the edits work.
+    const fixing = newActionLog()
+    for (const error of ['missing return', 'cannot find X', 'type mismatch', 'unused value']) {
+      noteAction(fixing, actionOf({ tool: 'Edit', file_path: '/a.swift' }, { result: {} })!)
+      noteAction(fixing, bash('swift build', failed(`a.swift:1: error: ${error}`))!)
+    }
+    expect(struggleOf(fixing)).toBeNull()
+
+    // The same error three times, edits in between: stuck, not yet stark.
+    const same = newActionLog()
+    for (let i = 0; i < 3; i += 1) {
+      noteAction(same, actionOf({ tool: 'Edit', file_path: '/a.swift' }, { result: {} })!)
+      noteAction(same, bash('swift build', failed(`a.swift:${i}: error: missing return`))!)
+    }
+    expect(struggleOf(same)).toEqual({ reason: '`swift build` failed 3 times the same way', isStark: false })
+    noteAction(same, bash('swift build', failed('a.swift:9: error: missing return'))!)
+    expect(struggleOf(same)?.isStark).toBe(true)
+    // A pass clears it.
+    noteAction(same, bash('swift build')!)
+    expect(struggleOf(same)).toBeNull()
   })
 })

@@ -47,12 +47,27 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 - **A delegation section in the lead's system prompt**, telling it when to hand work off, how to write a brief that stands alone, when to do it itself, and when it may say a stronger model is needed. Its text depends only on the lead's model and your settings, so it does not change between requests and does not break the prompt cache.
 - **Routing of general-purpose subagents**: when the lead starts one without picking a model, Haiku sorts the task and the subagent runs on the cheapest tier that fits, never above the lead.
 - **Learning that persists across sessions**. A helper counts as struggling when it:
-  - runs long (15 steps on Haiku, 35 on Sonnet), and the next tier takes over mid-run
+  - gets stuck (see below), and the next tier takes over mid-run
   - hands the task back with `HANDOFF:`
-  - has 3 or more failed tool calls
   - gets the same brief again from the lead after it finished, or a brief saying its work was wrong ("redo", "still failing", "the helper missed…"). A follow-up that only touches the same files does not count, and neither does the same edit to a different file.
 
   Each struggle becomes a lesson, and similar tasks later start on the next tier up.
+
+### Stuck, not busy
+
+A helper is taken over only when it is stuck, never because it took many steps: a big task needs them. Stuck means one of these:
+
+- the same action failed the same way 3 times with no success in between: the same build with the same error, or an edit whose text is not in the file
+- more than half of its last 8 actions failed (5 or more)
+
+Only actions that change or run something are judged: shell commands, edits and writes, and connector tools. These count neither way:
+
+- looking around: reads, searches and read-only commands, even when they find nothing
+- refusals that are not the model's doing: a permission prompt, the worktree guard, a blocked `sleep`, or a file that must be read before it is edited
+
+Fixing one compile error after another, with edits that work in between, is progress and not a struggle. A helper that was stuck is judged afresh on the tier that takes over, and a continued helper is judged afresh on each run.
+
+Before 0.5.0, a helper was also taken over after 15 steps on Haiku or 35 on Sonnet, and that taught a lesson. Those lessons are dropped when they load.
 
 ### Follow-ups go to the helper that has the files
 
@@ -60,7 +75,7 @@ When the lead starts a new helper for work on files a finished helper just handl
 
 The router only does this when it is cheaper than a fresh helper:
 
-- the helper finished cleanly (no long run, hand-back or failed tool calls), and no brief since said its work was wrong
+- the helper finished cleanly (not stuck, no hand-back or error), and no brief since said its work was wrong
 - it runs on the same model the new brief would get: a pricier helper costs more than a fresh cheap one, and a cheaper one may not manage the task
 - its prompt cache is still warm (within 80% of the cache lifetime its own requests show: about 4 minutes for a 5-minute cache, 48 for a 1-hour one)
 - its context is small enough that resending it beats starting over: under 60K tokens on Haiku (whose price rises past 100K), 80K on the others
@@ -74,7 +89,7 @@ The lead's Agent call then answers that the brief was passed on. The Agent call 
 A stronger model always sounds like a good idea to the model asking for it, so every way up needs evidence:
 
 - **The expert** is refused unless the brief starts with `Why expert: <what was tried and what is beyond the lead>` and a cheap Haiku reviewer accepts that reason. The reviewer refuses vague reasons ("it is complex", "a stronger model is more capable") and refuses when unsure. At most two expert runs are allowed per lead turn.
-- **Above the lead's model**, a lesson must have been learned twice, and a helper that runs long must also have 3 or more failed tool calls. One re-send or one long run only ever earns the lead's own tier.
+- **Above the lead's model**, a lesson must have been learned twice, and a helper must be plainly stuck: the same failure 4 times, or 3 times while most of its actions fail. One re-send or one ordinary stuck run only ever earns the lead's own tier.
 - **Lessons come back down**: after 3 clean, quick runs of a lifted task, its lesson drops a tier, so the cheaper model gets another go. A lesson seen only once fades after 30 days.
 - **Sorting general-purpose subagents** never sends one above the lead.
 
@@ -82,11 +97,11 @@ A stronger model always sounds like a good idea to the model asking for it, so e
 
 When the session's own model looks stuck, the band above the prompt suggests moving up, with buttons to switch the session (`/model`), turn on the expert, or dismiss. It needs at least two points of evidence:
 
-- 3 failed tool calls in a lead turn is one point, 6 is two
+- the lead turn getting stuck, judged as for helpers, is one point, and plainly stuck is two. The number of tool calls or failures alone counts for nothing
 - saying the same task still does not work once is one point, twice is two
 - the lead ending its message with `Stronger model suggested: <reason>` is one point, and only after at least 5 tool calls
 
-A helper that fails at the highest tier it may use (a `HANDOFF:` or failed tool calls, plus another signal) suggests turning on the expert. Each task gets one suggestion at most, and a lead on Fable is never told to go higher.
+A helper that fails at the highest tier it may use (a `HANDOFF:` or getting stuck, plus another signal) suggests turning on the expert. Each task gets one suggestion at most, and a lead on Fable is never told to go higher.
 
 A line above the prompt shows helpers per model, estimated savings and lessons learned, with an Off button.
 
@@ -111,6 +126,7 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/register.tsx`: the hooks (system prompt, subagent spawns, steps, tool calls, the band, `/router`)
 - `hooks/helpers.ts`: the helper definitions and the delegation instructions
 - `hooks/learn.ts`: lessons, task matching, struggle thresholds, evidence for suggestions
+- `hooks/struggle.ts`: what counts as stuck, as opposed to busy
 - `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates

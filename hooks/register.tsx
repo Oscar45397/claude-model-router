@@ -41,15 +41,13 @@ import {
   timesDearer,
 } from './helpers'
 import {
-  ERRORS_ABOVE_LEAD,
   FLOOR_SIMILARITY,
   HINT_SIMILARITY,
   HITS_ABOVE_LEAD,
   RESEND_WINDOW_MS,
   RETRY,
   RETRY_WINDOW_MS,
-  STEP_CAP,
-  STRUGGLE_ERRORS,
+  QUICK_RUN_STEPS,
   SUGGEST_SCORE,
   addLesson,
   isLesson,
@@ -77,6 +75,8 @@ import {
   shortPath,
   touchOf,
 } from './reuse'
+import { actionOf, newActionLog, noteAction, struggleOf } from './struggle'
+import type { ActionLog } from './struggle'
 
 const DEFAULT_SETTINGS: RouterSettings = {
   enabled: true,
@@ -136,12 +136,15 @@ type Dispatch = {
   ceiling: RouterTier
   /** The tier it runs on now. */
   tier: RouterTier
-  /** The tier that ran out of steps, once a stronger one took over. */
+  /** The tier that got stuck, once a stronger one took over. */
   struggled: RouterTier | null
+  /** What showed it was stuck on that tier. */
+  struggledWhy: string | null
+  /** Its recent actions on the tier it runs on now: what shows it stuck, never how many steps it took. */
+  actions: ActionLog
   /** Whether a lesson lifted it, so a clean run counts toward lowering that lesson. */
   isLiftedByLesson: boolean
   steps: number
-  toolErrors: number
   isLearned: boolean
   endedAt: number | null
   /** Its last run ended with no struggle, hand-back or error, and no brief since said it was wrong. */
@@ -162,7 +165,7 @@ type LeadTurn = {
   task: string
   retries: number
   toolCalls: number
-  toolErrors: number
+  actions: ActionLog
   experts: number
 }
 
@@ -213,9 +216,13 @@ async function changeSettings(
   return next
 }
 
+/** The reason old lessons gave for a helper that only ran long. */
+const RAN_LONG = /ran out of steps/i
+
 async function loadLessons($: EngineInterface): Promise<RouterLesson[]> {
   const stored = await $.store.get(LESSONS_KEY)
-  return Array.isArray(stored) ? stored.filter(isLesson) : []
+  // Before 0.5.0 a helper that only ran long was taken over and taught a lesson; those lessons were wrong.
+  return Array.isArray(stored) ? stored.filter(isLesson).filter(l => !RAN_LONG.test(l.why)) : []
 }
 
 async function saveLessons($: EngineInterface, lessons: RouterLesson[]): Promise<void> {
@@ -376,7 +383,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
 
 function lessonsText(lessons: readonly RouterLesson[]): string {
   if (lessons.length === 0) {
-    return 'No lessons yet. The router learns when a helper runs long, fails tool calls, hands a task back, or the lead sends the same task again or says the work was wrong.'
+    return 'No lessons yet. The router learns when a helper gets stuck (the same failure again and again, or most of its actions failing), hands a task back, or the lead sends the same task again or says the work was wrong. Running long teaches nothing.'
   }
   const rows = lessons
     .slice(0, 20)
@@ -437,7 +444,7 @@ export const register: Register = on => {
       task: before ? before.task : e.text,
       retries: before ? before.retries + 1 : 0,
       toolCalls: 0,
-      toolErrors: 0,
+      actions: newActionLog(),
       experts: 0,
     }
 
@@ -626,9 +633,10 @@ export const register: Register = on => {
       ceiling,
       tier: ran,
       struggled: null,
+      struggledWhy: null,
+      actions: newActionLog(),
       isLiftedByLesson,
       steps: 0,
-      toolErrors: 0,
       isLearned: false,
       endedAt: null,
       isClean: false,
@@ -651,22 +659,27 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
-  // Each helper step runs at its tier's effort; one that runs long hands over to the next tier.
+  // Each helper step runs at its tier's effort; one that is stuck hands over to the next tier.
+  // Running long never does: a big task needs many steps.
   on('turn.step', async function* ($, e, next) {
     const d = e.agentId === undefined ? undefined : memory.dispatches.get(e.agentId)
     if (!d) return yield* next(e)
 
     d.steps += 1
-    if (d.struggled === null && d.steps > STEP_CAP[d.tier]) {
-      // Running long alone earns the lead's tier; above it, failed tool calls must back it up.
-      const limit = d.toolErrors >= ERRORS_ABOVE_LEAD ? d.ceiling : d.parentTier
+    const stuck = d.struggled === null ? struggleOf(d.actions) : null
+    if (stuck) {
+      // Stuck earns the lead's tier; above it, only plainly stuck does.
+      const limit = stuck.isStark ? d.ceiling : d.parentTier
       if (rank(d.tier) < rank(limit)) {
         const up = lower(nextTier(d.tier), limit)
-        $.ui.log(`↗ ${LABEL[d.tier]} helper took ${d.steps - 1} steps on "${clip(d.description, 50)}", so ${LABEL[up]} takes over`)
+        $.ui.log(`↗ ${LABEL[d.tier]} helper is stuck on "${clip(d.description, 50)}" (${stuck.reason}), so ${LABEL[up]} takes over`)
         d.struggled = d.tier
+        d.struggledWhy = stuck.reason
         d.tier = up
+        // The new tier is judged on its own actions.
+        d.actions = newActionLog()
         await update($, statsAtom, s => ({ ...s, raised: s.raised + 1 }))
-        await noteLast($, d.description, up, 'escalated', 'took over a long run')
+        await noteLast($, d.description, up, 'escalated', stuck.reason)
       }
     }
 
@@ -689,16 +702,17 @@ export const register: Register = on => {
     const ran = await next(e)
     // A brief the router passed on to a helper answers as an error, but nothing failed.
     const isPassedOn = e.tool === 'Agent' && memory.passedOn.delete(e.tool_use_id)
-    const isError = ran.deny === undefined && ran.isError === true && !isPassedOn
     noteFile(memory, e, ran.deny === undefined && ran.isError !== true)
+    // Only actions that change or run something are judged, and refusals that are not the model's doing never count.
+    const action = isPassedOn ? null : actionOf(e, ran)
     if (e.agentId === undefined) {
       if (memory.lead) {
         memory.lead.toolCalls += 1
-        if (isError) memory.lead.toolErrors += 1
+        if (action) noteAction(memory.lead.actions, action)
       }
     } else {
       const d = memory.dispatches.get(e.agentId)
-      if (d && isError) d.toolErrors += 1
+      if (d && action) noteAction(d.actions, action)
     }
     return ran
   }).catch(($, e, next) => next(e))
@@ -849,7 +863,7 @@ async function afterLeadTurn($: EngineInterface, memory: Memory, turnId: string,
   const tier = tierOf(await $.session.model())
   if (!settings.enabled || !tier || tier === 'fable' || memory.suggested.has(keyOf(lead.task))) return
 
-  const { score, evidence } = leadEvidence({ ...lead, answer })
+  const { score, evidence } = leadEvidence({ ...lead, stuck: struggleOf(lead.actions), answer })
   if (score < SUGGEST_SCORE) {
     if (evidence.length > 0) $.ui.log(`model-router: not enough to suggest a stronger model (${evidence.join('; ')})`, { to: 'debug' })
     return
@@ -868,16 +882,17 @@ async function afterHelperRun(
   d.endedAt = await $.clock.now()
   const handoff = HANDOFF.exec(answer)?.[1]?.trim()
   const signals: string[] = []
-  if (d.struggled) signals.push(`${LABEL[d.struggled]} ran out of steps`)
+  // Stuck on the tier it finished on: the same failure again and again, or most actions failing.
+  const stuck = struggleOf(d.actions)
+  if (d.struggled) signals.push(`${LABEL[d.struggled]} got stuck: ${d.struggledWhy ?? 'its actions kept failing'}`)
   if (handoff) signals.push(`${LABEL[d.tier]} handed it back: ${clip(handoff, 50)}`)
   if (isError) signals.push(`${LABEL[d.tier]} hit an error`)
-  if (d.toolErrors >= STRUGGLE_ERRORS) signals.push(`${d.toolErrors} failed tool calls on ${LABEL[d.tier]}`)
+  if (stuck) signals.push(`${LABEL[d.tier]} got stuck: ${stuck.reason}`)
   d.isClean = signals.length === 0 && d.struggled === null
 
   if (signals.length === 0) {
     // A lifted task that ran cleanly and quickly counts toward lowering its lesson.
-    const quick = Number.isFinite(STEP_CAP[d.tier]) ? STEP_CAP[d.tier] / 3 : 10
-    if (d.isLiftedByLesson && d.steps <= quick && d.toolErrors <= 1) {
+    if (d.isLiftedByLesson && d.steps <= QUICK_RUN_STEPS[d.tier] && d.actions.failures <= 1) {
       await saveLessons($, noteCleanRun(await loadLessons($), d.task))
     }
     return
@@ -891,7 +906,7 @@ async function afterHelperRun(
   if (!d.struggled) await noteLast($, d.description, d.tier, handoff ? 'handed-back' : 'struggled', why)
 
   // It failed at the highest tier it may use: say so, if the evidence holds up.
-  const finalFailed = Boolean(handoff) || isError || d.toolErrors >= STRUGGLE_ERRORS
+  const finalFailed = Boolean(handoff) || isError || stuck !== null
   const target = nextTier(d.tier)
   const isAtTop = rank(d.tier) >= rank(d.ceiling) && target !== d.tier
   const score = signals.length + (hits >= 2 ? 1 : 0)
@@ -913,7 +928,7 @@ function startRun(d: Dispatch, brief: string): void {
     for (const p of pathsOf(brief)) d.loaded.add(normalPath(p))
   }
   d.steps = 0
-  d.toolErrors = 0
+  d.actions = newActionLog()
   d.isLearned = false
   d.isClean = false
   d.endedAt = null
