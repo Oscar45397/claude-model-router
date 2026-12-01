@@ -119,24 +119,45 @@ export function actionOf(e: CallInput, ran: CallOutput): Action | null {
 export type ActionLog = {
   /** The last FAIL_WINDOW judged actions: true for a failure. */
   recent: boolean[]
+  /** The same last actions in full, for explaining a move up. */
+  last: Action[]
   /** Per action and error: how many times in a row it failed that way. A success of the action clears it. */
-  repeats: Map<string, { label: string; count: number }>
+  repeats: Map<string, { label: string; signature: string; count: number }>
+  /** Judged actions this run. */
+  judged: number
   /** Judged failures this run. */
   failures: number
 }
 
-export const newActionLog = (): ActionLog => ({ recent: [], repeats: new Map(), failures: 0 })
+export const newActionLog = (): ActionLog => ({ recent: [], last: [], repeats: new Map(), judged: 0, failures: 0 })
 
 export function noteAction(log: ActionLog, a: Action): void {
+  log.judged += 1
   log.recent.push(a.isFailure)
   if (log.recent.length > FAIL_WINDOW) log.recent.shift()
+  log.last.push(a)
+  if (log.last.length > FAIL_WINDOW) log.last.shift()
   if (!a.isFailure) {
     for (const id of log.repeats.keys()) if (id.startsWith(`${a.key}\u0000`)) log.repeats.delete(id)
     return
   }
   log.failures += 1
   const id = `${a.key}\u0000${a.signature}`
-  log.repeats.set(id, { label: a.label, count: (log.repeats.get(id)?.count ?? 0) + 1 })
+  log.repeats.set(id, { label: a.label, signature: a.signature, count: (log.repeats.get(id)?.count ?? 0) + 1 })
+}
+
+/** What a log shows, in plain words: the facts a move up is explained from. */
+export function factsOf(log: ActionLog): string[] {
+  const facts = [`${log.judged} action${log.judged === 1 ? '' : 's'} that ran or changed something, ${log.failures} failed`]
+  let worst: { label: string; signature: string; count: number } | null = null
+  for (const r of log.repeats.values()) if (!worst || r.count > worst.count) worst = r
+  if (worst && worst.count >= 2) {
+    facts.push(`${worst.label} failed ${worst.count} times in a row the same way: "${clip(worst.signature, 100)}"`)
+  }
+  if (log.last.length > 0) {
+    facts.push(`last ${log.last.length}: ${log.last.map(a => `${a.isFailure ? '✗' : '✓'} ${clip(a.label, 40)}`).join(' · ')}`)
+  }
+  return facts
 }
 
 export type Struggle = {

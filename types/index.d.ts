@@ -30,19 +30,73 @@ export type RouterLast = {
   outcome: HelperOutcome
 }
 
+/** One number per tier. */
+export type TierNumbers = { haiku: number; sonnet: number; opus: number; fable: number }
+
 export type RouterStats = {
   /** Helpers started this session. */
   sent: number
-  byTier: { haiku: number; sonnet: number; opus: number; fable: number }
-  /** Helpers moved up a tier: by a lesson, a re-sent task, or running long. */
+  byTier: TierNumbers
+  /** Helpers moved up a tier: by a lesson, a re-sent task, or being stuck. */
   raised: number
   /** Expert runs the reviewer refused for want of a concrete reason. */
   refused: number
   /** Follow-ups passed to a finished helper that had their files loaded, instead of a new helper. */
   reused: number
-  /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they cost. */
+  /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they and the router's Haiku calls cost. */
   savedUsd: number
+  /** What the helpers and the router's own Haiku calls cost, at list prices. */
+  spentUsd: number
+  /** Of savedUsd, what each tier's helpers saved; negative for an expert above the lead. */
+  savedByTier: TierNumbers
+  /** Tokens each tier's helpers processed: prompt (fresh, cached and cache writes) and output. */
+  tokensByTier: TierNumbers
 }
+
+/** A time the router moved work to a stronger model, or said one is needed, and what it saw. */
+export type RouterMove = {
+  at: number
+  /**
+   * `took-over`: a stuck helper handed over mid-run. `raised`: a helper started a tier up.
+   * `suggested`: a stronger model was suggested. `expert`: the reviewer let an expert run.
+   * `refused`: the reviewer did not.
+   */
+  kind: 'took-over' | 'raised' | 'suggested' | 'expert' | 'refused'
+  /** The task, as the lead described it. */
+  task: string
+  from: RouterTier | null
+  to: RouterTier
+  /** The rule that fired, in plain words. */
+  reason: string
+  /** The facts behind it: steps, the actions judged and how they ended. */
+  evidence: string[]
+}
+
+/**
+ * One session's helper totals, in a file of its own under the Claude
+ * configuration folder, so sessions running at once never overwrite each other.
+ */
+export type RouterSessionRecord = {
+  v: 1
+  id: string
+  /** The last part of the session's folder; `no folder` for the desktop app's scratch folders. */
+  folder: string
+  /** The session's first prompt, cut short, to tell sessions in one folder apart. */
+  title: string
+  lead: RouterTier | null
+  startedAt: number
+  updatedAt: number
+  /** When it ended cleanly; a session that was killed keeps null and goes stale. */
+  endedAt: number | null
+  /** Helpers running at the last write. */
+  running: number
+  stats: RouterStats
+  /** Its latest moves up. */
+  moves: RouterMove[]
+}
+
+/** A question put to Haiku about the router's moves, and its answer once it is in. */
+export type RouterAnswer = { question: string; text: string | null }
 
 /** Something the router learned: tasks like `text` need at least `minTier`. */
 export type RouterLesson = {
@@ -80,6 +134,12 @@ declare module 'claude-code' {
       suggestion: Shaped<RouterSuggestion | null>
       /** How many lessons are stored (the lessons themselves live in $.store). */
       lessonCount: number
+      /** Helpers of this session running now. */
+      running: number
+      /** This session's moves up, newest last. */
+      moves: Shaped<RouterMove[]>
+      /** The "Why?" answer shown under a suggestion. */
+      answer: Shaped<RouterAnswer | null>
     }
   }
 }

@@ -47,6 +47,14 @@ type Seen = {
   /** What each helper step carries besides its 15K cached prompt, and the cache it writes. */
   stepInput: number
   cacheWrite: { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number }
+  /** Files the mod wrote or a test put there, by path. */
+  files: Record<string, string>
+  sessionId: string
+  /** What the engine lists as the session's agents. */
+  agents: Record<string, unknown>[]
+  /** What Haiku is asked when it explains, and what it answers. */
+  explained: { system: string; prompt: string }[]
+  explainReply: string
 }
 
 const BY_HAND = {
@@ -71,6 +79,11 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     resumes: [],
     stepInput: 2_000,
     cacheWrite: {},
+    files: {},
+    sessionId: 'session-1',
+    agents: [],
+    explained: [],
+    explainReply: 'Needed: `npm test fail` failed the same way 3 times with nothing working in between.',
   }
   let agents = 0
   mock.store(on, stored)
@@ -119,13 +132,36 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     return { text: `Model set to ${e.args}` }
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('model.complete', () => ({
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/test' : undefined }))
+  on('session.id', () => ({ value: seen.sessionId }))
+  on('session.cwd', () => ({ value: '/home/test/projects/demo' }))
+  on('agent.list', () => ({ value: seen.agents as never }))
+  on('fs.write', (_, e) => {
+    seen.files[e.path] = e.text
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: Object.keys(seen.files).some(f => f === e.path || f.startsWith(`${e.path}/`)) }))
+  on('fs.read', (_, e) => {
+    const text = seen.files[e.path]
+    if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
+    return { value: text }
+  })
+  on('fs.list', (_, e) => ({
+    value: Object.keys(seen.files)
+      .filter(f => f.startsWith(`${e.path}/`))
+      .map((f, i) => ({ name: f.slice(e.path.length + 1), kind: 'file' as const, size: 1, mtimeMs: i, isLink: false })),
+  }))
+  on('model.complete', (_, e) => {
+    const isExplain = typeof e.system === 'string' && e.system.startsWith('You explain')
+    if (isExplain) seen.explained.push({ system: String(e.system), prompt: String(e.prompt) })
+    return {
     value: {
       isAnswered: true,
-      text: seen.reply,
+      text: isExplain ? seen.explainReply : seen.reply,
       usage: { input_tokens: 400, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     },
-  }))
+  }
+  })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_, e) {
     seen.stepModels.push(e.model)
@@ -156,6 +192,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     return call.includes('fail') ? { result: 'error: build failed', text: 'error: build failed', isError: true as const } : { result: {} }
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
 
   return seen
 }
@@ -580,11 +617,11 @@ describe('what the person sees', () => {
     }
   })
 
-  test('/router reports the session', async ($, on) => {
+  test('/router status reports the settings and the session', async ($, on) => {
     const spawn = spawnFor(engine(on))
     await start($)
     await spawn($, QUICK, 'Fix the typo in README.md')
-    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    const status = await $.command.run({ command: 'router', args: 'status', ...BY_HAND })
 
     expect(status.text).toContain('1 helper started (Haiku 1)')
   })
@@ -705,7 +742,7 @@ describe('the expert above the lead', () => {
     const refused = await trySpawn($, SONNET, EXPERT, 'Why expert: this is a complex and important feature\nAdd dark mode')
     expect(refused.deny).toContain('no attempt or specific difficulty')
     expect(seen.logs.some(l => l.includes('expert refused'))).toBe(true)
-    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    const status = await $.command.run({ command: 'router', args: 'status', ...BY_HAND })
     expect(status.text).toContain('1 expert request refused')
   })
 
@@ -835,7 +872,7 @@ describe('suggesting a stronger model', () => {
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
     await ui.press({ key: 'router-expert' })
     await ui.unmount()
-    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    const status = await $.command.run({ command: 'router', args: 'status', ...BY_HAND })
     expect(status.text).toContain('up to Opus (reviewed)')
   })
 
@@ -904,7 +941,7 @@ describe('follow-ups go to the helper that has the files', () => {
 
     const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
     expect(lessons.text).toContain('No lessons yet')
-    const status = await $.command.run({ command: 'router', args: '', ...BY_HAND })
+    const status = await $.command.run({ command: 'router', args: 'status', ...BY_HAND })
     expect(status.text).toContain('1 follow-up passed to a helper')
   })
 
@@ -1096,5 +1133,238 @@ describe('stuck, not busy', () => {
     // A pass clears it.
     noteAction(same, bash('swift build')!)
     expect(struggleOf(same)).toBeNull()
+  })
+})
+
+const SESSIONS = '/home/test/.claude/model-router/sessions'
+
+/** Another session's file, as that session would have written it. */
+function otherSession(seen: Seen, id: string, fields: Record<string, unknown>): void {
+  seen.files[`${SESSIONS}/${id}.json`] = JSON.stringify({
+    v: 1,
+    id,
+    folder: 'other-project',
+    title: 'Port the importer',
+    lead: 'opus',
+    startedAt: clock.now() - 3_600_000,
+    updatedAt: clock.now() - 60_000,
+    endedAt: null,
+    running: 0,
+    stats: {
+      sent: 5,
+      byTier: { haiku: 3, sonnet: 2, opus: 0, fable: 0 },
+      raised: 0,
+      refused: 0,
+      reused: 0,
+      savedUsd: 1.5,
+      spentUsd: 0.2,
+      savedByTier: { haiku: 1, sonnet: 0.5, opus: 0, fable: 0 },
+      tokensByTier: { haiku: 100_000, sonnet: 50_000, opus: 0, fable: 0 },
+    },
+    moves: [],
+    ...fields,
+  })
+}
+
+const router = async ($: Engine, args: string): Promise<string> =>
+  String((await $.command.run({ command: 'router', args, ...BY_HAND })).text ?? '')
+
+describe('/router summary', () => {
+  test('/router is a short summary: helpers, savings per tier, and the settings line', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo in README.md')
+    await runHelper($, id, 'claude-haiku-5-5')
+    const text = await router($, '')
+
+    expect(text).toContain('Helpers this session: 1 started')
+    expect(text).toMatch(/Est\. saved \$0\.\d+: helpers cost \$0\.\d+ where Opus would have cost ~\$0\.\d+/)
+    expect(text).toContain('Where the savings went')
+    expect(text).toMatch(/Haiku +█+ +100% +saved \$0\.\d+ · 1 helper · ~\d+k tokens/)
+    expect(text).toContain('Helpers on (Opus lead) · expert off · effort balanced')
+    expect(text).toContain('/router-ask')
+    expect(text.split('\n').length).toBeLessThan(15)
+  })
+
+  test('lists the subagents running now, the router\'s and others, and the band counts the running helpers', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, WORKER, 'Add a retry to the uploader in src/upload.ts')
+    seen.agents = [
+      { id, kind: 'local_agent', taskStatus: 'running', type: WORKER, description: 'uploader retry', startTime: clock.now(), model: SONNET },
+      { id: 'explore-1', kind: 'local_agent', taskStatus: 'running', type: 'Explore', description: 'find the config loader', startTime: clock.now(), model: SONNET },
+      { id: 'old-1', kind: 'local_agent', taskStatus: 'completed', type: 'Explore', description: 'done already', startTime: clock.now(), model: SONNET },
+    ]
+    await clock.advance(90_000)
+    const text = await router($, '')
+
+    expect(text).toContain('Helpers this session: 1 started · 1 running')
+    expect(text).toContain('Running now')
+    expect(text).toMatch(/Sonnet +Add a retry to the uploader in +0 steps · 1m/)
+    expect(text).toMatch(/Explore \(Sonnet\) +find the config loader +1m/)
+    expect(text).not.toContain('done already')
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /Helpers: Sonnet 1 · 1 running/ })).toBeDefined()
+    await ui.unmount()
+
+    await runHelper($, id, SONNET)
+    seen.agents = []
+    expect(await router($, '')).not.toContain('Running now')
+  })
+
+  test('each session writes its own file, marked ended when it ends', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    expect(Object.keys(seen.files)).toEqual([])
+    await leadTurn($, 'Tidy the docs folder')
+    const id = await spawn($, QUICK, 'Fix the typo in README.md')
+    await runHelper($, id, 'claude-haiku-5-5')
+
+    const path = `${SESSIONS}/session-1.json`
+    const record = JSON.parse(seen.files[path] ?? '{}')
+    expect(record).toMatchObject({ v: 1, id: 'session-1', folder: 'demo', title: 'Tidy the docs folder', lead: 'opus', endedAt: null, running: 0 })
+    expect(record.stats.sent).toBe(1)
+    expect(record.stats.byTier.haiku).toBe(1)
+    expect(record.stats.savedUsd).toBeGreaterThan(0)
+
+    await $.session.end({ reason: 'other', sessionId: 'session-1' } as Parameters<Engine['session']['end']>[0])
+    expect(JSON.parse(seen.files[path] ?? '{}').endedAt).not.toBeNull()
+  })
+
+  test('other sessions show with their numbers; only a recent one counts as running', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    otherSession(seen, 'session-live', { running: 2 })
+    otherSession(seen, 'session-stale', { running: 3, updatedAt: clock.now() - 3_600_000, folder: 'stale-project' })
+    otherSession(seen, 'session-done', { endedAt: clock.now() - 86_400_000, updatedAt: clock.now() - 86_400_000, folder: 'done-project' })
+    await spawn($, QUICK, 'Fix the typo in README.md')
+    const text = await router($, '')
+
+    expect(text).toContain('Sessions')
+    expect(text).toMatch(/● this session +demo · 1 helper · saved \$0\.\d+ · 1 running/)
+    expect(text).toMatch(/● 1m ago +other-project · 5 helpers · saved \$1\.50 · 2 running/)
+    expect(text).toMatch(/  1h ago +stale-project · 5 helpers · saved \$1\.50$/m)
+    expect(text).toMatch(/  yesterday +done-project/)
+    expect(text).toMatch(/All 4 sessions since .*: 16 helpers · est\. saved \$4\.\d+/)
+
+    const list = await router($, 'sessions')
+    expect(list).toContain('"Port the importer"')
+    expect(list).toContain('Opus lead · 5 helpers (Haiku 3, Sonnet 2)')
+  })
+
+  test('a broken or foreign file in the sessions folder is skipped', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    seen.files[`${SESSIONS}/broken.json`] = '{ not json'
+    seen.files[`${SESSIONS}/foreign.json`] = JSON.stringify({ hello: 'world' })
+    await spawn($, QUICK, 'Fix the typo in README.md')
+    const text = await router($, '')
+    expect(text).toContain('Helpers this session: 1 started')
+    expect(text).not.toContain('Sessions')
+  })
+})
+
+describe('/router-ask', () => {
+  test('a takeover is recorded with its facts, and Haiku explains it from them', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
+    expect(seen.logs.some(l => l.includes('takes over · /router-ask explains'))).toBe(true)
+
+    const moves = await router($, 'moves')
+    expect(moves).toContain('this session: Haiku → Sonnet on "Fix the flaky date parser test')
+    expect(moves).toContain('rule: stuck: `npm test fail` failed 3 times the same way')
+    expect(moves).toContain('4 steps on Haiku before it handed over')
+    expect(moves).toContain('3 actions that ran or changed something, 3 failed')
+    expect(moves).toContain('failed 3 times in a row the same way: "error: build failed"')
+
+    const answer = await $.command.run({ command: 'router-ask', args: 'was this really needed or just a lot of testing?', ...BY_HAND })
+    expect(answer.text).toContain('Needed: `npm test fail` failed the same way 3 times')
+    expect(answer.text).toContain("Haiku's reading of the one move the router recorded")
+    expect(seen.explained).toHaveLength(1)
+    expect(seen.explained[0]?.system).toContain('The number of steps never counts')
+    expect(seen.explained[0]?.prompt).toContain('rule: stuck: `npm test fail` failed 3 times')
+    expect(seen.explained[0]?.prompt).toContain('The person asks: was this really needed or just a lot of testing?')
+
+    // /router ask works too, and the move is in the session's file for other sessions to ask about.
+    expect(await router($, 'ask why Sonnet?')).toContain('Needed:')
+    expect(seen.explained[1]?.prompt).toContain('The person asks: why Sonnet?')
+    expect(JSON.parse(seen.files[`${SESSIONS}/session-1.json`] ?? '{}').moves[0]).toMatchObject({ kind: 'took-over', from: 'haiku', to: 'sonnet' })
+  })
+
+  test('with nothing moved up, it says so without asking Haiku', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the typo in README.md')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 40 })
+    const answer = await $.command.run({ command: 'router-ask', args: 'why did it upgrade?', ...BY_HAND })
+    expect(answer.text).toContain('Nothing has moved to a stronger model')
+    expect(seen.explained).toHaveLength(0)
+  })
+
+  test('a move in another session from the last day is explained too, an older one is not', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    const move = { kind: 'took-over', task: 'Chrome lookup', from: 'sonnet', to: 'opus', reason: 'stuck: 6 of its last 8 actions failed', evidence: ['last 8: ✗ `node probe.js`'] }
+    otherSession(seen, 'session-other', { moves: [{ ...move, at: clock.now() - 120_000 }] })
+    otherSession(seen, 'session-old', { folder: 'old', updatedAt: clock.now() - 3 * 86_400_000, moves: [{ ...move, task: 'Old thing', at: clock.now() - 3 * 86_400_000 }] })
+    await $.command.run({ command: 'router-ask', args: '', ...BY_HAND })
+
+    expect(seen.explained[0]?.prompt).toContain('another session (other-project): Sonnet → Opus on "Chrome lookup"')
+    expect(seen.explained[0]?.prompt).not.toContain('Old thing')
+    expect(seen.explained[0]?.prompt).toContain('was that really needed')
+  })
+
+  test('with /router rules it shows the facts instead of asking Haiku', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    await router($, 'rules')
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
+    const answer = await router($, 'ask why?')
+    expect(answer).toContain('Haiku is off')
+    expect(answer).toContain('rule: stuck:')
+    expect(seen.explained).toHaveLength(0)
+  })
+
+  test('a lesson that starts a helper higher is recorded with the lesson', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/utils/date.test.ts')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6, failedAfter: 4, failedMid: 3 })
+    // Past the re-send window, so only the lesson lifts it.
+    await clock.advance(2 * 60 * 60 * 1000)
+    await spawn($, QUICK, 'The date parser test in src/utils/date.test.ts is flaky again')
+    const moves = await router($, 'moves')
+    expect(moves).toMatch(/this session: Haiku → Sonnet on "The date parser test .*" \(a helper started a tier up\)/)
+    expect(moves).toContain('rule: a similar task needed Sonnet before')
+    expect(moves).toContain('lesson: tasks like "Fix the flaky date parser test')
+  })
+
+  test('the suggestion has a Why? button that shows Haiku\'s answer under it', async ($, on) => {
+    const seen = engine(on, SONNET)
+    seen.explainReply = 'Doubtful: different errors each time, with edits working in between.'
+    await start($)
+    await leadTurn($, 'Fix the flaky integration tests', { calls: 8, failed: 6 })
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await ui.press({ key: 'router-why' })
+    expect(await ui.find({ type: 'Text', text: /Doubtful: different errors each time/ })).toBeDefined()
+    expect(seen.explained[0]?.prompt).toContain('your session\'s model looked stuck')
+    expect(seen.explained[0]?.prompt).toContain('8 tool calls this turn')
+    await ui.press({ key: 'router-dismiss' })
+    expect(await ui.find({ type: 'Text', text: /Doubtful/ })).toBeUndefined()
+    await ui.unmount()
   })
 })

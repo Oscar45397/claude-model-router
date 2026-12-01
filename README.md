@@ -105,13 +105,62 @@ When the session's own model looks stuck, the band above the prompt suggests mov
 
 A helper that fails at the highest tier it may use (a `HANDOFF:` or getting stuck, plus another signal) suggests turning on the expert. Each task gets one suggestion at most, and a lead on Fable is never told to go higher.
 
-A line above the prompt shows helpers per model, estimated savings and lessons learned, with an Off button.
+A line above the prompt shows helpers per model, how many are running, estimated savings and lessons learned, with an Off button.
+
+### Seeing what it saved, across sessions
+
+`/router` is a short summary, like `/usage`:
+
+```
+Helpers this session: 5 started · 1 running · 1 moved up
+Est. saved $0.280: helpers cost $0.100 where Opus would have cost ~$0.380
+
+Where the savings went
+  Haiku   ███████████░░░░░  66%  saved $0.184 · 3 helpers · ~174k tokens
+  Sonnet  █████░░░░░░░░░░░  34%  saved $0.095 · 2 helpers · ~174k tokens
+
+Running now
+  Sonnet  Add a retry to the uploader               0 steps · 2m
+
+Sessions
+  ● this session  demo · 5 helpers · saved $0.280 · 1 running
+  ● 3m ago        website · 5 helpers · saved $1.50 · 2 running
+    yesterday     game · 5 helpers · saved $1.50
+  All 3 sessions since 28 Nov: 15 helpers · est. saved $3.28 (helpers cost $0.500)
+```
+
+- **Running now** lists every subagent of this session that is still running, the router's helpers with their steps and any other (such as `Explore`) by its type.
+- **Sessions** covers the other sessions too, the ones open now and the ones before. ● marks a session with helpers running. Each session keeps its totals in a file of its own under `~/.claude/model-router/sessions/`, so sessions running at the same time never overwrite each other. A session with helpers running writes at least once a minute, and one that has not written for 10 minutes no longer counts as running.
+- `/router sessions` lists them all, with each session's first prompt and its helpers per model.
+- The old long status is `/router status`.
+
+### Asking why it moved up
+
+Each time work moves to a stronger model, the router records the rule that fired and the facts behind it. Those are:
+
+- the steps taken
+- how many actions ran and how many failed
+- which action kept failing, and with what error
+- the last few actions, each with ✓ or ✗
+
+This covers a stuck helper handing over, a helper starting a tier up because of a lesson or a re-sent task, a suggestion to switch models, and an expert the reviewer let run or refused.
+
+`/router-ask <question>` (or `/router ask <question>`) gives Haiku those records, from this session and from other sessions in the last day, and has it answer your question. Haiku names the rule and the facts, then gives a verdict:
+
+- **needed**: the same failure repeated, or most actions failed
+- **doubtful**: it looks like an ordinary edit-and-test loop, or the facts are thin
+
+That shows whether a move up was needed, or whether the task only took a lot of testing. `/router moves` shows the same records without Haiku. When the band suggests a stronger model, its **Why?** button asks the same question and shows the answer under the suggestion. With `/router rules`, Haiku is not asked and you get the records instead.
 
 ## Commands
 
 | Command | Does |
 | --- | --- |
-| `/router` | Status for this session |
+| `/router` | Short summary: this session, subagents running now, other sessions |
+| `/router status` | Settings and the long status for this session |
+| `/router sessions` | Every session with helpers, newest first |
+| `/router moves` | Each move to a stronger model, with the rule and the facts |
+| `/router-ask <question>` | Haiku explains the moves up from those facts (also `/router ask <question>`) |
 | `/router on` / `off` | Turn helpers and delegation on or off |
 | `/router up opus` / `up fable` / `up off` | Allow an expert helper above your session's model, reviewed per request |
 | `/router effort lean` / `balanced` / `thorough` | How hard helpers think on each tier |
@@ -132,6 +181,8 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
+- `hooks/report.ts`: the `/router` summary, the sessions list and the per-session files
+- `hooks/explain.ts`: what `/router-ask` hands Haiku, and the moves it reads
 - `tests/router.test.tsx`: run with `claude plugin test .`
 
 ## License

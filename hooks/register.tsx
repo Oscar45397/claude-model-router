@@ -5,8 +5,11 @@ import type {
   EffortPreset,
   HelperOutcome,
   HelperRole,
+  RouterAnswer,
   RouterLast,
   RouterLesson,
+  RouterMove,
+  RouterSessionRecord,
   RouterSettings,
   RouterStats,
   RouterSuggestion,
@@ -75,7 +78,20 @@ import {
   shortPath,
   touchOf,
 } from './reuse'
-import { actionOf, newActionLog, noteAction, struggleOf } from './struggle'
+import { DEFAULT_QUESTION, EXPLAIN_SYSTEM, NOTHING_MOVED, movesText, movesToAsk } from './explain'
+import {
+  MAX_MOVES,
+  MAX_SESSIONS,
+  SAVE_EVERY_MS,
+  emptyTiers,
+  fileOf,
+  folderLabel,
+  readRecord,
+  sessionsText,
+  summaryText,
+} from './report'
+import type { RunningRow } from './report'
+import { actionOf, factsOf, newActionLog, noteAction, struggleOf } from './struggle'
 import type { ActionLog } from './struggle'
 
 const DEFAULT_SETTINGS: RouterSettings = {
@@ -92,6 +108,9 @@ const EMPTY_STATS: RouterStats = {
   refused: 0,
   reused: 0,
   savedUsd: 0,
+  spentUsd: 0,
+  savedByTier: emptyTiers(),
+  tokensByTier: emptyTiers(),
 }
 
 // Change a tag when that value's fields change: an earlier version's value
@@ -101,12 +120,17 @@ const settingsAtom = atom({ plugin: 'model-router', key: 'settings' } as const, 
 })
 const lastAtom = atom({ plugin: 'model-router', key: 'last' } as const, null, { shape: 'last-3' })
 const statsAtom = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, {
-  shape: 'stats-4',
+  shape: 'stats-5',
 })
 const suggestionAtom = atom({ plugin: 'model-router', key: 'suggestion' } as const, null, {
   shape: 'suggestion-1',
 })
 const lessonCountAtom = atom({ plugin: 'model-router', key: 'lessonCount' } as const, 0)
+const runningAtom = atom({ plugin: 'model-router', key: 'running' } as const, 0)
+const NO_MOVES: RouterMove[] = []
+const movesAtom = atom({ plugin: 'model-router', key: 'moves' } as const, NO_MOVES, { shape: 'moves-1' })
+const NO_ANSWER: RouterAnswer | null = null
+const answerAtom = atom({ plugin: 'model-router', key: 'answer' } as const, NO_ANSWER, { shape: 'answer-1' })
 
 const SETTINGS_KEY = 'settings'
 const LESSONS_KEY = 'lessons'
@@ -146,6 +170,8 @@ type Dispatch = {
   isLiftedByLesson: boolean
   steps: number
   isLearned: boolean
+  /** When its current run started. */
+  startedAt: number
   endedAt: number | null
   /** Its last run ended with no struggle, hand-back or error, and no brief since said it was wrong. */
   isClean: boolean
@@ -185,6 +211,15 @@ type Memory = {
   passedOn: Set<string>
   /** A follow-up sent to a finished helper, until its run starts: the brief, and when it had ended. */
   followUps: Map<string, { brief: string; endedAt: number | null }>
+  /** The session's first prompt, for telling sessions apart in /router sessions. */
+  firstPrompt: string | null
+  /** When this module first saw the session. */
+  startedAt: number | null
+  /** This session's file as last written. */
+  record: RouterSessionRecord | null
+  lastSave: number
+  /** Where session files go; undefined until looked up, null when there is no home folder. */
+  dir: string | null | undefined
 }
 
 const keyOf = (task: string): string => task.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200)
@@ -274,7 +309,7 @@ async function ensureHelpers($: EngineInterface, memory: Memory): Promise<void> 
 
 async function chargeHaiku($: EngineInterface, usage: Parameters<typeof costOf>[0]): Promise<void> {
   const spent = costOf(usage, 'haiku')
-  if (spent > 0) await update($, statsAtom, s => ({ ...s, savedUsd: s.savedUsd - spent }))
+  if (spent > 0) await update($, statsAtom, s => ({ ...s, savedUsd: s.savedUsd - spent, spentUsd: s.spentUsd + spent }))
 }
 
 async function classify($: EngineInterface, task: string, hints: readonly Hint[]): Promise<Verdict | null> {
@@ -318,9 +353,26 @@ async function judgeExpert(
   return parseJudgement(reply.text) ?? judgeByRules(why)
 }
 
-async function suggest($: EngineInterface, memory: Memory, s: RouterSuggestion): Promise<void> {
+async function suggest(
+  $: EngineInterface,
+  memory: Memory,
+  s: RouterSuggestion,
+  facts: readonly string[],
+): Promise<void> {
   memory.suggested.add(keyOf(s.task))
   await update($, suggestionAtom, () => s)
+  await noteMove($, memory, {
+    at: await $.clock.now(),
+    kind: 'suggested',
+    task: s.task,
+    from: s.from,
+    to: s.to,
+    reason:
+      s.kind === 'lead'
+        ? `your session's model looked stuck: ${s.evidence.join('; ')}`
+        : `the ${LABEL[s.from]} helper failed at the highest tier it may use: ${s.evidence.join('; ')}`,
+    evidence: [...facts],
+  })
   const who = s.kind === 'lead' ? LABEL[s.from] : `The ${LABEL[s.from]} helper`
   $.ui.toast(`${who} looks stuck. A stronger model is suggested above the prompt.`, { timeoutMs: 8000 })
   $.ui.log(
@@ -330,6 +382,7 @@ async function suggest($: EngineInterface, memory: Memory, s: RouterSuggestion):
 
 async function clearSuggestion($: EngineInterface): Promise<void> {
   await update($, suggestionAtom, () => null)
+  await update($, answerAtom, () => null)
 }
 
 async function switchModel($: EngineInterface, to: RouterTier): Promise<void> {
@@ -355,8 +408,9 @@ function tierCounts(stats: RouterStats, joiner: string): string {
     .join(joiner)
 }
 
-function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | null): string {
+function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | null, running: number): string {
   const parts = [`Helpers: ${tierCounts(stats, ' · ')}`]
+  if (running > 0) parts.push(`${running} running`)
   if (stats.reused > 0) parts.push(`${stats.reused} reused`)
   parts.push(`est. saved ${formatUsd(stats.savedUsd)}`)
   if (lessonCount > 0) parts.push(`${lessonCount} learned`)
@@ -377,7 +431,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
     `The lead (your session's model) hands small work to ${QUICK_FIX_TYPE} (Haiku) and routine work to ${WORKER_TYPE} (Sonnet)${
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
-    'Commands: /router on · off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · lessons · forget · reset',
+    'Commands: /router (the summary) · status · sessions · moves · on · off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · lessons · forget · reset · /router-ask <question>',
   ].join('\n')
 }
 
@@ -392,6 +446,207 @@ function lessonsText(lessons: readonly RouterLesson[]): string {
   return `Lessons (newest first):\n${rows.join('\n')}${more}\n\nA lesson drops a tier after 3 clean runs, and one seen only once fades after 30 days. /router forget clears them.`
 }
 
+async function noteMove($: EngineInterface, memory: Memory, move: RouterMove): Promise<void> {
+  await update($, movesAtom, moves => [...moves, move].slice(-MAX_MOVES))
+  await saveSession($, memory)
+}
+
+const runningCount = (memory: Memory): number => [...memory.dispatches.values()].filter(d => d.endedAt === null).length
+
+async function syncRunning($: EngineInterface, memory: Memory): Promise<void> {
+  const running = runningCount(memory)
+  if (running !== (await read($, runningAtom))) await update($, runningAtom, () => running)
+}
+
+async function sessionId($: EngineInterface): Promise<string> {
+  try {
+    return await $.session.id()
+  } catch {
+    return ''
+  }
+}
+
+/** The folder of session files: one per session, so sessions running at once never overwrite each other. */
+async function sessionsDir($: EngineInterface, memory: Memory): Promise<string | null> {
+  if (memory.dir === undefined) {
+    try {
+      const own = await $.env.get('CLAUDE_CONFIG_DIR')
+      const home = await $.env.get('HOME')
+      const config = own || (home ? `${home}/.claude` : '')
+      memory.dir = config ? `${config}/model-router/sessions` : null
+    } catch {
+      memory.dir = null
+    }
+  }
+  return memory.dir
+}
+
+/** Writes this session's totals to its own file; `isEnding` marks it ended. Nothing is written before the first helper. */
+async function saveSession($: EngineInterface, memory: Memory, isEnding = false): Promise<void> {
+  try {
+    const stats = await read($, statsAtom)
+    const moves = await read($, movesAtom)
+    if (stats.sent === 0 && stats.spentUsd === 0 && moves.length === 0) return
+    const dir = await sessionsDir($, memory)
+    const id = await sessionId($)
+    if (!dir || !id) return
+    const now = await $.clock.now()
+    const path = `${dir}/${fileOf(id)}`
+    let before = memory.record?.id === id ? memory.record : null
+    if (!before && (await $.fs.exists(path))) {
+      const text = await $.fs.read(path)
+      before = typeof text === 'string' ? readRecord(JSON.parse(text)) : null
+    }
+    const record: RouterSessionRecord = {
+      v: 1,
+      id,
+      folder: folderLabel(await $.session.cwd()),
+      title: before?.title || clip((memory.firstPrompt ?? '').replace(/\s+/g, ' ').trim(), 80),
+      lead: tierOf(await $.session.model()),
+      startedAt: before?.startedAt || memory.startedAt || now,
+      updatedAt: now,
+      endedAt: isEnding ? now : null,
+      running: isEnding ? 0 : runningCount(memory),
+      stats,
+      moves: moves.slice(-MAX_MOVES),
+    }
+    await $.fs.write(path, JSON.stringify(record))
+    memory.record = record
+    memory.lastSave = now
+  } catch (error) {
+    $.ui.log(`model-router: could not save this session's totals (${String(error)})`, { to: 'debug' })
+  }
+}
+
+/** Every session's file, newest first. */
+async function loadSessions($: EngineInterface, memory: Memory): Promise<RouterSessionRecord[]> {
+  const dir = await sessionsDir($, memory)
+  if (!dir) return []
+  let entries: Awaited<ReturnType<EngineInterface['fs']['list']>> = []
+  try {
+    if (!(await $.fs.exists(dir))) return []
+    entries = await $.fs.list(dir)
+  } catch {
+    return []
+  }
+  const files = entries
+    .filter(f => f.kind === 'file' && f.name.endsWith('.json'))
+    .sort((a, b) => (b.mtimeMs ?? 0) - (a.mtimeMs ?? 0))
+    .slice(0, MAX_SESSIONS)
+  const records: RouterSessionRecord[] = []
+  for (const f of files) {
+    try {
+      const text = await $.fs.read(`${dir}/${f.name}`)
+      const record = typeof text === 'string' ? readRecord(JSON.parse(text)) : null
+      if (record) records.push(record)
+    } catch {
+      // A file another session is writing, or one that is not ours: skipped.
+    }
+  }
+  return records
+}
+
+/** Every session with helpers, this one as it stands now. */
+async function allSessions($: EngineInterface, memory: Memory, id: string): Promise<RouterSessionRecord[]> {
+  await saveSession($, memory)
+  const others = (await loadSessions($, memory)).filter(r => r.id !== id)
+  return memory.record?.id === id ? [memory.record, ...others] : others
+}
+
+/** The subagents of this session running now: the router's helpers with their tier and steps, any other by its type. */
+async function runningNow($: EngineInterface, memory: Memory, now: number): Promise<RunningRow[]> {
+  let agents: Awaited<ReturnType<EngineInterface['agent']['list']>> = []
+  try {
+    agents = await $.agent.list()
+  } catch {
+    agents = []
+  }
+  const rows: RunningRow[] = []
+  for (const a of agents) {
+    if (a.kind !== 'local_agent' || (a.taskStatus !== 'running' && a.taskStatus !== 'pending')) continue
+    const d = memory.dispatches.get(a.id)
+    const tier = tierOf(a.model ?? '')
+    rows.push({
+      label: d ? LABEL[d.tier] : `${a.type}${tier ? ` (${LABEL[tier]})` : ''}`,
+      task: d?.description ?? a.description,
+      elapsedMs: now - (d?.startedAt ?? a.startTime),
+      steps: d ? d.steps : null,
+    })
+  }
+  // The router's own helpers the engine did not list.
+  for (const d of memory.dispatches.values()) {
+    if (d.endedAt !== null || agents.some(a => a.id === d.agentId)) continue
+    rows.push({ label: LABEL[d.tier], task: d.description, elapsedMs: now - d.startedAt, steps: d.steps })
+  }
+  return rows
+}
+
+async function summary($: EngineInterface, memory: Memory): Promise<string> {
+  const id = await sessionId($)
+  const sessions = await allSessions($, memory, id)
+  const now = await $.clock.now()
+  return summaryText({
+    settings: await read($, settingsAtom),
+    stats: await read($, statsAtom),
+    lessonCount: await read($, lessonCountAtom),
+    lead: tierOf(await $.session.model()),
+    helpersRunning: runningCount(memory),
+    running: await runningNow($, memory, now),
+    sessions,
+    thisId: id,
+    now,
+  })
+}
+
+/** The moves up Haiku would read, newest first, as the router recorded them. */
+async function placedMoves($: EngineInterface, memory: Memory) {
+  const id = await sessionId($)
+  const others = (await loadSessions($, memory)).filter(r => r.id !== id)
+  return movesToAsk(await read($, movesAtom), others, await $.clock.now())
+}
+
+async function movesList($: EngineInterface, memory: Memory): Promise<string> {
+  const moves = await placedMoves($, memory)
+  if (moves.length === 0) return NOTHING_MOVED
+  return `Moves to a stronger model, newest first, as the router recorded them:\n${movesText(moves, await $.clock.now())}\n\n/router-ask <question> has Haiku explain them.`
+}
+
+/** `/router-ask`: Haiku answers a question about the moves up, from what the router recorded and nothing else. */
+async function ask($: EngineInterface, memory: Memory, question: string): Promise<string> {
+  const moves = await placedMoves($, memory)
+  if (moves.length === 0) return NOTHING_MOVED
+  const facts = movesText(moves, await $.clock.now())
+  const settings = await read($, settingsAtom)
+  if (settings.classifier === 'rules') {
+    return `Haiku is off (/router rules), so here is what the router recorded:\n${facts}`
+  }
+  try {
+    const reply = await $.model.complete({
+      model: 'haiku',
+      system: EXPLAIN_SYSTEM,
+      prompt: `The router's log, newest first:\n${facts}\n\nThe person asks: ${question.trim() || DEFAULT_QUESTION}`,
+      maxTokens: 700,
+      effort: 'low',
+      timeoutMs: 20_000,
+    })
+    await chargeHaiku($, reply.usage)
+    if (reply.isAnswered && reply.text.trim()) {
+      const count = moves.length === 1 ? 'the one move' : `the ${moves.length} latest moves`
+      return `${reply.text.trim()}\n\n(Haiku's reading of ${count} the router recorded; /router moves shows them as recorded.)`
+    }
+  } catch (error) {
+    $.ui.log(`model-router: Haiku could not explain (${String(error)})`, { to: 'debug' })
+  }
+  return `Haiku did not answer, so here is what the router recorded:\n${facts}`
+}
+
+/** The suggestion's "Why?" button: the answer shows under the suggestion. */
+async function explainSuggestion($: EngineInterface, memory: Memory): Promise<void> {
+  await update($, answerAtom, () => ({ question: DEFAULT_QUESTION, text: null }))
+  const text = await ask($, memory, DEFAULT_QUESTION)
+  await update($, answerAtom, () => ({ question: DEFAULT_QUESTION, text }))
+}
+
 export const register: Register = on => {
   const memory: Memory = {
     dispatches: new Map(),
@@ -404,6 +659,11 @@ export const register: Register = on => {
     redirected: new Set(),
     passedOn: new Set(),
     followUps: new Map(),
+    firstPrompt: null,
+    startedAt: null,
+    record: null,
+    lastSave: 0,
+    dir: undefined,
   }
 
   on('session.start', async ($, e, next) => {
@@ -413,9 +673,17 @@ export const register: Register = on => {
     await saveLessons($, lessons)
     await $.command.register({
       name: 'router',
-      description: 'Helper subagents: status, lessons, the expert above your model, helper effort, on/off',
-      argumentHint: 'on | off | up opus | up fable | up off | effort lean|balanced|thorough | lessons | forget',
+      description: 'Helper subagents: a short summary of this and past sessions, plus settings, lessons and moves up',
+      argumentHint: 'status | sessions | moves | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | lessons | forget',
     })
+    await $.command.register({
+      name: 'router-ask',
+      description: 'Ask Haiku why the router moved work to a stronger model, from what it recorded',
+      argumentHint: '<question>',
+    })
+    memory.startedAt ??= await $.clock.now()
+    // A reload starts the module's own record of helpers over, so none counts as running.
+    await update($, runningAtom, () => 0)
     await ensureHelpers($, memory)
 
     return next(e)
@@ -437,6 +705,7 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined || e.text.trim() === '') return next(e)
+    memory.firstPrompt ??= e.text
     const before = memory.isNextTurnRetry ? memory.previousLead : null
     memory.isNextTurnRetry = false
     memory.lead = {
@@ -490,8 +759,9 @@ export const register: Register = on => {
       const d = memory.dispatches.get(resumed)
       const followUp = memory.followUps.get(resumed)
       memory.followUps.delete(resumed)
-      if (d && result.deny === undefined) startRun(d, followUp?.brief ?? e.prompt)
+      if (d && result.deny === undefined) startRun(d, followUp?.brief ?? e.prompt, await $.clock.now())
       else if (d && followUp) d.endedAt = followUp.endedAt
+      await syncRunning($, memory)
       return result
     }
 
@@ -530,8 +800,10 @@ export const register: Register = on => {
         }
       }
       const verdict = await judgeExpert($, parentTier, up, e.prompt, why)
+      const expertMove = { task: e.description, from: parentTier, to: up, evidence: [`Why expert: ${clip(why, 300)}`] }
       if (!verdict.isApproved) {
         await update($, statsAtom, s => ({ ...s, refused: s.refused + 1 }))
+        await noteMove($, memory, { ...expertMove, at: await $.clock.now(), kind: 'refused', reason: `reviewer refused: ${verdict.reason}` })
         await noteLast($, e.description, up, 'refused', `expert refused: ${verdict.reason}`)
         $.ui.log(`✋ ${LABEL[up]} expert refused for "${clip(e.description, 50)}": ${verdict.reason}`)
         return {
@@ -541,6 +813,7 @@ export const register: Register = on => {
       if (memory.lead) memory.lead.experts += 1
       tier = up
       reason = `reviewer approved: ${verdict.reason}`
+      await noteMove($, memory, { ...expertMove, at: await $.clock.now(), kind: 'expert', reason })
     } else {
       const lessons = await loadLessons($)
       let start: RouterTier | null = tierOf(e.model) ?? (role === 'general' ? null : REGISTERED_TIER[role])
@@ -556,6 +829,8 @@ export const register: Register = on => {
       }
       if (!start) return next(e)
       tier = start
+      // Why it starts above where it would: the rule and the facts, for /router-ask.
+      const lifts: { reason: string; evidence: string[] }[] = []
 
       // The same task sent again after a helper finished it, or a brief saying its work was wrong:
       // that helper did not do the job. A brief that only overlaps is a follow-up, not a failure,
@@ -573,6 +848,7 @@ export const register: Register = on => {
             )
             .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
       if (earlier) {
+        const wasClean = earlier.isClean
         earlier.isClean = false
         const minTier = nextTier(earlier.struggled ?? earlier.tier)
         if (!earlier.isLearned) {
@@ -585,6 +861,16 @@ export const register: Register = on => {
           tier = lifted
           reason = 'sent again, so a stronger helper'
           isRaised = true
+          const had = earlier.struggled
+            ? `a ${LABEL[earlier.struggled]} helper, taken over by ${LABEL[earlier.tier]},`
+            : `a ${LABEL[earlier.tier]} helper`
+          lifts.push({
+            reason: `the lead sent this task again after ${had} had it${isRedo(e.prompt) ? ', saying the earlier work was wrong' : ''}`,
+            evidence: [
+              `the earlier helper on "${clip(earlier.description, 60)}" ${wasClean ? 'had finished without trouble' : `had trouble${earlier.struggledWhy ? `: ${earlier.struggledWhy}` : ''}`}`,
+              `the new brief: "${clip(e.prompt.replace(/\s+/g, ' ').trim(), 200)}"`,
+            ],
+          })
         }
       }
 
@@ -598,10 +884,27 @@ export const register: Register = on => {
           reason = `learned: a similar task needed ${LABEL[lifted]}`
           isRaised = true
           isLiftedByLesson = true
+          lifts.push({
+            reason: `a similar task needed ${LABEL[learned.minTier]} before`,
+            evidence: [
+              `lesson: tasks like "${clip(learned.text, 90)}" need at least ${LABEL[learned.minTier]}, learned ${learned.hits}× because ${learned.why}`,
+            ],
+          })
         }
       }
       // A cheap helper never goes above the lead on the lead's say-so alone: that is the expert's job.
       tier = lower(tier, isLiftedByLesson ? ceiling : parentTier)
+      if (lifts.length > 0 && rank(tier) > rank(start)) {
+        await noteMove($, memory, {
+          at: now,
+          kind: 'raised',
+          task: e.description,
+          from: start,
+          to: tier,
+          reason: lifts.map(l => l.reason).join('; '),
+          evidence: lifts.flatMap(l => l.evidence),
+        })
+      }
 
       // A follow-up on files a finished helper still has loaded goes to that helper, on the same tier.
       if (memory.isBackground && !isPassedBefore && !isRedo(e.prompt)) {
@@ -638,6 +941,7 @@ export const register: Register = on => {
       isLiftedByLesson,
       steps: 0,
       isLearned: false,
+      startedAt: await $.clock.now(),
       endedAt: null,
       isClean: false,
       loaded: new Set(pathsOf(e.prompt).map(normalPath)),
@@ -655,6 +959,8 @@ export const register: Register = on => {
     const arrow = isRaised || rank(ran) > rank(parentTier) ? '↗' : '↘'
     const effort = effortFor(role, ran, settings.effort)
     $.ui.log(`${arrow} ${LABEL[ran]} helper (${effort} effort) on "${clip(e.description, 50)}": ${reason}`)
+    await syncRunning($, memory)
+    await saveSession($, memory)
 
     return result
   }).catch(($, e, next) => next(e))
@@ -672,7 +978,18 @@ export const register: Register = on => {
       const limit = stuck.isStark ? d.ceiling : d.parentTier
       if (rank(d.tier) < rank(limit)) {
         const up = lower(nextTier(d.tier), limit)
-        $.ui.log(`↗ ${LABEL[d.tier]} helper is stuck on "${clip(d.description, 50)}" (${stuck.reason}), so ${LABEL[up]} takes over`)
+        $.ui.log(
+          `↗ ${LABEL[d.tier]} helper is stuck on "${clip(d.description, 50)}" (${stuck.reason}), so ${LABEL[up]} takes over · /router-ask explains`,
+        )
+        await noteMove($, memory, {
+          at: await $.clock.now(),
+          kind: 'took-over',
+          task: d.description,
+          from: d.tier,
+          to: up,
+          reason: `stuck: ${stuck.reason}`,
+          evidence: [`${d.steps - 1} step${d.steps === 2 ? '' : 's'} on ${LABEL[d.tier]} before it handed over`, ...factsOf(d.actions)],
+        })
         d.struggled = d.tier
         d.struggledWhy = stuck.reason
         d.tier = up
@@ -691,8 +1008,19 @@ export const register: Register = on => {
     if (usage) {
       d.context = contextOf(usage)
       d.cacheMs = cacheMsOf(usage) ?? d.cacheMs
-      const saved = costOf(usage, d.parentModel) - costOf(usage, usage.model)
-      if (saved !== 0) await update($, statsAtom, s => ({ ...s, savedUsd: s.savedUsd + saved }))
+      const ranOn = tierOf(usage.model) ?? d.tier
+      const spent = costOf(usage, usage.model)
+      const saved = costOf(usage, d.parentModel) - spent
+      const tokens = contextOf(usage)
+      await update($, statsAtom, s => ({
+        ...s,
+        savedUsd: s.savedUsd + saved,
+        spentUsd: s.spentUsd + spent,
+        savedByTier: { ...s.savedByTier, [ranOn]: s.savedByTier[ranOn] + saved },
+        tokensByTier: { ...s.tokensByTier, [ranOn]: s.tokensByTier[ranOn] + tokens },
+      }))
+      // While helpers run, other sessions see this one's numbers at most a minute old.
+      if ((await $.clock.now()) - memory.lastSave >= SAVE_EVERY_MS) await saveSession($, memory)
     }
 
     return result
@@ -723,12 +1051,56 @@ export const register: Register = on => {
       return next(e)
     }
     const d = memory.dispatches.get(e.agentId)
-    if (d) await afterHelperRun($, memory, d, e.answer, e.reason === 'error')
+    if (d) {
+      await afterHelperRun($, memory, d, e.answer, e.reason === 'error')
+      await syncRunning($, memory)
+      await saveSession($, memory)
+    }
     return next(e)
   })
 
+  // A run stopped or failed in the background may end without a turn of its own ending.
+  on('agent.report', async ($, e, next) => {
+    const result = await next(e)
+    const d = memory.dispatches.get(e.agentId)
+    if (d && d.endedAt === null && !memory.followUps.has(e.agentId)) {
+      d.endedAt = await $.clock.now()
+      await syncRunning($, memory)
+      await saveSession($, memory)
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // The session's file is marked ended; a /clear goes on under a new id, so its numbers start over.
+  on('session.end', async ($, e, next) => {
+    await saveSession($, memory, true)
+    if (e.reason === 'clear') {
+      await update($, statsAtom, () => EMPTY_STATS)
+      await update($, movesAtom, () => [])
+      await update($, answerAtom, () => null)
+      memory.record = null
+      memory.firstPrompt = null
+      memory.startedAt = await $.clock.now()
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: 'router-ask' }, async ($, e) => ({
+    text: await ask($, memory, e.args),
+    isTextDisplayOnly: true,
+  }))
+
   on('command.run', { command: 'router' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase().replace(/\s+/g, ' ')
+    if (arg === '') return { text: await summary($, memory), isTextDisplayOnly: true }
+    if (arg === 'ask' || arg.startsWith('ask ')) {
+      return { text: await ask($, memory, e.args.trim().slice(3)), isTextDisplayOnly: true }
+    }
+    if (arg === 'sessions') {
+      const id = await sessionId($)
+      return { text: sessionsText(await allSessions($, memory, id), id, await $.clock.now()), isTextDisplayOnly: true }
+    }
+    if (arg === 'moves') return { text: await movesList($, memory), isTextDisplayOnly: true }
     let note = ''
     switch (arg) {
       case 'on':
@@ -778,7 +1150,6 @@ export const register: Register = on => {
         await saveLessons($, [])
         note = 'All lessons forgotten.'
         break
-      case '':
       case 'status':
         break
       default:
@@ -816,6 +1187,7 @@ export const register: Register = on => {
     }
 
     if (shown) {
+      const answer = await read($, answerAtom)
       const who = shown.kind === 'lead' ? LABEL[shown.from] : `The ${LABEL[shown.from]} helper`
       const to = shown.to
       return (
@@ -823,6 +1195,7 @@ export const register: Register = on => {
           <Text>
             ⚠ {who} looks stuck on "{clip(shown.task.replace(/\s+/g, ' ').trim(), 50)}": {shown.evidence.join(', ')}.
           </Text>
+          {answer && <Text dimColor>{answer.text ?? 'Asking Haiku why…'}</Text>}
           <Box>
             {shown.kind === 'lead' && (
               <Button key="router-switch" variant="primary" label={`Switch to ${LABEL[to]}`} onPress={() => switchModel($, to)} />
@@ -830,6 +1203,7 @@ export const register: Register = on => {
             {(to === 'opus' || to === 'fable') && (
               <Button key="router-expert" label={`Use ${LABEL[to]} expert`} onPress={() => allowExpert($, to)} />
             )}
+            {!answer && <Button key="router-why" label="Why?" onPress={() => explainSuggestion($, memory)} />}
             <Button key="router-dismiss" label="Dismiss" onPress={() => clearSuggestion($)} />
           </Box>
         </Box>
@@ -838,10 +1212,11 @@ export const register: Register = on => {
 
     const lessonCount = await read($, lessonCountAtom)
     const last = await read($, lastAtom)
+    const running = await read($, runningAtom)
 
     return (
       <Box>
-        <Text dimColor>{bandText(stats, lessonCount, last)} </Text>
+        <Text dimColor>{bandText(stats, lessonCount, last, running)} </Text>
         <Button
           key="router-off"
           label="Off"
@@ -863,12 +1238,18 @@ async function afterLeadTurn($: EngineInterface, memory: Memory, turnId: string,
   const tier = tierOf(await $.session.model())
   if (!settings.enabled || !tier || tier === 'fable' || memory.suggested.has(keyOf(lead.task))) return
 
-  const { score, evidence } = leadEvidence({ ...lead, stuck: struggleOf(lead.actions), answer })
+  const stuck = struggleOf(lead.actions)
+  const { score, evidence } = leadEvidence({ ...lead, stuck, answer })
   if (score < SUGGEST_SCORE) {
     if (evidence.length > 0) $.ui.log(`model-router: not enough to suggest a stronger model (${evidence.join('; ')})`, { to: 'debug' })
     return
   }
-  await suggest($, memory, { kind: 'lead', from: tier, to: nextTier(tier), task: lead.task, evidence })
+  const facts = [
+    `${lead.toolCalls} tool call${lead.toolCalls === 1 ? '' : 's'} this turn${lead.retries > 0 ? `; the person said it was still not right ${lead.retries}×` : ''}`,
+    ...(stuck ? [`stuck: ${stuck.reason}`] : []),
+    ...factsOf(lead.actions),
+  ]
+  await suggest($, memory, { kind: 'lead', from: tier, to: nextTier(tier), task: lead.task, evidence }, facts)
 }
 
 /** At the end of a helper run: learn from a struggle, credit a clean run, suggest going higher when nothing higher is allowed. */
@@ -917,17 +1298,18 @@ async function afterHelperRun(
       to: target,
       task: d.task,
       evidence: hits >= 2 ? [...signals, 'it failed at this before'] : signals,
-    })
+    }, [`${d.steps} step${d.steps === 1 ? '' : 's'} on ${LABEL[d.tier]}`, ...factsOf(d.actions)])
   }
 }
 
 /** A helper continued with a new message starts a run of its own: fresh counts, the new brief. */
-function startRun(d: Dispatch, brief: string): void {
+function startRun(d: Dispatch, brief: string, now: number): void {
   if (brief.trim()) {
     d.task = brief
     for (const p of pathsOf(brief)) d.loaded.add(normalPath(p))
   }
   d.steps = 0
+  d.startedAt = now
   d.actions = newActionLog()
   d.isLearned = false
   d.isClean = false
