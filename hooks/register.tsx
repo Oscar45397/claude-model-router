@@ -123,6 +123,8 @@ import {
   summaryText,
 } from './report'
 import type { RunningRow } from './report'
+import { isCardShowing, newCardMemory, refreshCard, removeCard } from './overlay'
+import type { CardMemory } from './overlay'
 import { actionOf, factsOf, newActionLog, noteAction, struggleOf } from './struggle'
 import type { ActionLog } from './struggle'
 
@@ -287,6 +289,8 @@ type Memory = {
   geminiRuns: Map<string, RouterTier>
   /** A check or install of the Antigravity CLI in progress. */
   geminiBusy: Promise<void> | null
+  /** What the overlay add-on card last wrote (hooks/overlay.tsx). */
+  card: CardMemory
 }
 
 const keyOf = (task: string): string => task.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200)
@@ -318,6 +322,22 @@ async function changeSettings(
   await update($, settingsAtom, () => next)
   await $.store.set(SETTINGS_KEY, next)
   return next
+}
+
+/** Updates the overlay's Model router card, and takes up the overlay's choices for the router's settings. */
+async function showCard($: EngineInterface, memory: Memory): Promise<void> {
+  await refreshCard(
+    $,
+    memory.card,
+    {
+      settings: await read($, settingsAtom),
+      stats: await read($, statsAtom),
+      running: await read($, runningAtom),
+      sessionId: await sessionId($),
+      geminiRuns: (await read($, geminiAtom)).runs,
+    },
+    wanted => changeSettings($, () => wanted),
+  )
 }
 
 /** The reason old lessons gave for a helper that only ran long. */
@@ -973,6 +993,7 @@ export const register: Register = on => {
     isNextTurnAdvice: false,
     geminiRuns: new Map(),
     geminiBusy: null,
+    card: newCardMemory(),
   }
 
   on('session.start', async ($, e, next) => {
@@ -1006,6 +1027,7 @@ export const register: Register = on => {
       await setGemini($, s => ({ ...s, status: 'ready', path: known.path, models: known.models }))
     }
     if ((await read($, settingsAtom)).gemini && g.status !== 'installing') void checkGemini($, memory)
+    await showCard($, memory)
 
     return next(e)
   })
@@ -1409,6 +1431,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       await afterLeadTurn($, memory, e.turnId, e.answer)
+      await showCard($, memory)
       return next(e)
     }
     const d = memory.dispatches.get(e.agentId)
@@ -1416,6 +1439,7 @@ export const register: Register = on => {
       await afterHelperRun($, memory, d, e.answer, e.reason === 'error')
       await syncRunning($, memory)
       await saveSession($, memory)
+      await showCard($, memory)
     }
     return next(e)
   })
@@ -1428,6 +1452,7 @@ export const register: Register = on => {
       d.endedAt = await $.clock.now()
       await syncRunning($, memory)
       await saveSession($, memory)
+      await showCard($, memory)
     }
     return result
   }).catch(($, e, next) => next(e))
@@ -1435,6 +1460,7 @@ export const register: Register = on => {
   // The session's file is marked ended; a /clear goes on under a new id, so its numbers start over.
   on('session.end', async ($, e, next) => {
     await saveSession($, memory, true)
+    await removeCard($, memory.card)
     if (e.reason === 'clear') {
       await update($, statsAtom, () => EMPTY_STATS)
       await update($, movesAtom, () => [])
@@ -1550,6 +1576,8 @@ export const register: Register = on => {
       !gemini.isDismissed &&
       (gemini.status === 'missing' || gemini.status === 'installing' || gemini.status === 'failed' || gemini.status === 'signed-out')
     if (settings.enabled && stats.sent === 0 && gemini.runs === 0 && shown === null && !needsSetup) return next(e)
+    // The overlay's Model router card says the same; only a suggestion or the Gemini setup, which need an answer, stay.
+    if (shown === null && !needsSetup && (await isCardShowing($, memory.card))) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
 

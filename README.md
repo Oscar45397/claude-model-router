@@ -180,6 +180,25 @@ This covers a stuck helper handing over, a helper starting a tier up because of 
 
 That shows whether a move up was needed, or whether the task only took a lot of testing. `/router moves` shows the same records without Haiku. When the band suggests a stronger model, its **Why?** button asks the same question and shows the answer under the suggestion. With `/router rules`, Haiku is not asked and you get the records instead.
 
+## Overlay add-on
+
+With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop panel running, the router adds a **Model router** card under it: helpers started this session and how many run now, what they saved (and cost), how the helpers split across Haiku, Sonnet, Opus and Fable as bars, how many moved up or were reused, and the helpers and savings of your other sessions in the last 24 hours (from the session files under `~/.claude/model-router/sessions/`). It uses the overlay's add-on files (`~/.claude/overlay/addons/model-router.json`, see its `docs/ADDONS.md`), needs nothing installed, and does nothing when the overlay folder is not there.
+
+- **Starts and stops with the session**: the card is written when a session starts and after each helper and lead turn, with a 30 minute lifetime, and taken down when the session ends. Several sessions share the one card; whichever wrote last wins.
+- **The summary above the prompt stays away while the card shows.** The `Helpers: Haiku 1 · est. saved …` line and the "Helpers are off" line are not drawn while the overlay is running (its `state.json` was written in the last 2 minutes) and the card was written. A suggestion to move up a model is still drawn, because it needs an answer from you. If `state.json` is missing, broken or old, or the card was not written, the summary is drawn as before. The overlay does not tell add-ons when a card is switched off in its settings, so then the summary stays hidden: set **Prompt band** to Show.
+- **Settings in the overlay** (Settings > Add-ons > Model router). The overlay allows four settings per card, so related router settings share a row and every combination has a choice:
+
+  | Overlay setting | Choices | Is |
+  | --- | --- | --- |
+  | Helpers | Off, Own AI, Own rules, All AI, All rules | `/router off`; or on with `general off`/`general on` (Own/All) and `ai`/`rules` |
+  | Helper effort | Lean, Balanced, Thorough | `/router effort <preset>` |
+  | Expert above lead | Off, Opus, Fable | `/router up off`, `up opus`, `up fable` |
+  | Advisor and Gemini | Both, Advisor only, Gemini only, Neither | `/router advisor on`/`off` and the Gemini helper on/off |
+
+  There is no row for hiding the summary above the prompt. To keep it while the card shows, put `"band": "show"` in `~/.claude/overlay/addons/model-router.settings.json` (the default is to hide it).
+
+- **Which setting wins**: the latest change. While the overlay is running, a choice made in its settings is applied (and stored like a `/router` change) the next time the card updates, within a turn. A `/router` command is written back to the overlay's `model-router.settings.json`, so the panel shows it. At the start of a session the overlay's saved choices apply when the overlay is running; with the overlay closed its file is ignored and the stored `/router` settings stand, then the built-in defaults (helpers on, general-purpose routing on, AI classifier, effort balanced, no expert above the lead).
+
 ## Commands
 
 | Command | Does |
@@ -218,7 +237,8 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/report.ts`: the `/router` summary, the sessions list and the per-session files
 - `hooks/explain.ts`: what `/router-ask` hands Haiku, and the moves it reads
 - `hooks/advise.ts`: the advisor: whom a model asks, the `ask` tool, and what the stronger model reads
-- `tests/router.test.tsx`: run with `claude plugin test .`
+- `hooks/card.ts`, `hooks/overlay.tsx`: the overlay add-on card, its settings and the summary check
+- `tests/router.test.tsx`, `tests/overlay.test.tsx`: run with `claude plugin test .`
 
 ## License
 
