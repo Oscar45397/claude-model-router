@@ -66,6 +66,9 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 - **First run**: each session checks for `agy` in the background. If it is not installed, the band above the prompt says so with **Install**, which runs Google's official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, or the PowerShell one on Windows), plus **Not now** and **Turn off Gemini**. If `agy` is installed but lists no Gemini models, the band asks you to run `agy` once in a terminal to sign in, with **Check again**. The last result is remembered, so the next session offers Gemini from its first prompt.
 - **Savings**: each run's tokens, from agy's JSON output, are priced at the Claude tier the task was judged as and shown as Claude usage not spent (`/router gemini`). The band counts Gemini runs.
 - **Default on**: `/router gemini off` hides it from the lead, and `/router gemini on` brings it back.
+- **In the claude-overlay panel**: with [claude-overlay](https://github.com/Oscar45397/claude-overlay) installed (its `~/.claude/overlay` folder is there), each Gemini run shows under its session like any other subagent, in its Haiku helper's row: labelled with the Gemini model, with Gemini's latest step (`write_file src/queue.ts`) under the name, its tokens, and done, failed or stopped at the end. agy streams its events (`--output-format stream-json`) through a small local filter, `scripts/agy_stream.py`, which keeps the run's file `~/.claude/overlay/agents/gemini-<run>.json` up to date (the overlay's add-on Contract 4) and still prints the one result line the helper reads. The filter needs a `python3` (on a Mac, Apple's only when the command line tools are installed, so no install dialog pops up); without one, and on Windows, the run shows without live steps. Nothing is written without the overlay folder.
+- **Gemini card**: the overlay also gets a **Gemini** card (`~/.claude/overlay/addons/gemini.json`): runs, tokens and Claude usage not spent today, this session and over the last 30 days, added up from one small file per session in `~/.claude/model-router/gemini/usage/`. These are counted on this computer. They are **not** your Google plan's quota: agy fetches that from Google when it needs it and keeps no copy on disk, and has no command that prints it, so the card does not show a percentage.
+- **No tokens**: the run files, the filter and the card are local files only: no model calls, no network.
 
 ### Stuck, not busy
 
@@ -214,6 +217,8 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
 - `hooks/gemini.ts`: the Gemini models and how they are picked, the `agy` command, the installer, parsing agy's output
+- `hooks/gemini-overlay.ts`: Gemini runs as claude-overlay agent files, the per-session totals and the Gemini card
+- `scripts/agy_stream.py`: the live filter between agy's event stream and the overlay (`python3 tests/test_agy_stream.py`)
 - `docs/gemini-models.md`: the Gemini models ranked by price and benchmarks, with sources
 - `hooks/report.ts`: the `/router` summary, the sessions list and the per-session files
 - `hooks/explain.ts`: what `/router-ask` hands Haiku, and the moves it reads

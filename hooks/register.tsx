@@ -34,10 +34,12 @@ import {
 import type { Hint, Judgement, Verdict } from './classify'
 import {
   FIND_AGY,
+  FIND_PYTHON,
   GEMINI_TYPE,
   INSTALL_COMMAND,
   NO_GEMINI,
   agyCommand,
+  canStream,
   geminiLine,
   geminiStatusText,
   installArgv,
@@ -47,6 +49,20 @@ import {
   pickGeminiModel,
   wrapBrief,
 } from './gemini'
+import type { AgyRun } from './gemini'
+import {
+  CARD_ID,
+  addRun,
+  agentFileName,
+  buildUsageCard,
+  dayOf,
+  finalActivity,
+  finalStatus,
+  newRecord,
+  readUsage,
+  tokensOf,
+} from './gemini-overlay'
+import type { GeminiRun, UsageFile } from './gemini-overlay'
 import {
   EXPERT_TYPE,
   HANDOFF,
@@ -285,6 +301,10 @@ type Memory = {
   isNextTurnAdvice: boolean
   /** Gemini helpers running or run: the Claude tier each stood in for. */
   geminiRuns: Map<string, RouterTier>
+  /** Each Gemini run as the claude-overlay shows it, by its helper's agent id. */
+  geminiAgents: Map<string, GeminiRun>
+  /** A python3 for agy's live filter; null when there is none (or on Windows), undefined until looked for. */
+  geminiPython: string | null | undefined
   /** A check or install of the Antigravity CLI in progress. */
   geminiBusy: Promise<void> | null
 }
@@ -972,6 +992,8 @@ export const register: Register = on => {
     otherAsks: new Map(),
     isNextTurnAdvice: false,
     geminiRuns: new Map(),
+    geminiAgents: new Map(),
+    geminiPython: undefined,
     geminiBusy: null,
   }
 
@@ -1006,6 +1028,7 @@ export const register: Register = on => {
       await setGemini($, s => ({ ...s, status: 'ready', path: known.path, models: known.models }))
     }
     if ((await read($, settingsAtom)).gemini && g.status !== 'installing') void checkGemini($, memory)
+    void writeGeminiCard($).catch(() => undefined)
 
     return next(e)
   })
@@ -1377,6 +1400,7 @@ export const register: Register = on => {
   })).catch(() => ({ result: 'The advisor could not be asked. Decide with what you have.' }))
 
   on('tool.call', async ($, e, next) => {
+    if (e.agentId !== undefined && e.tool === 'Bash') await startGeminiCommand($, memory, e.agentId, e)
     const ran = await next(e)
     // A brief the router passed on to a helper answers as an error, but nothing failed.
     const isPassedOn = e.tool === 'Agent' && memory.passedOn.delete(e.tool_use_id)
@@ -1392,7 +1416,7 @@ export const register: Register = on => {
       const d = memory.dispatches.get(e.agentId)
       if (d && action) noteAction(d.actions, action)
       const stoodFor = memory.geminiRuns.get(e.agentId)
-      if (stoodFor && e.tool === 'Bash' && ran.deny === undefined) await noteGeminiRun($, stoodFor, ran.result)
+      if (stoodFor && e.tool === 'Bash' && ran.deny === undefined) await noteGeminiRun($, memory, e.agentId, stoodFor, ran.result, e)
     }
     if (!action?.isFailure || ran.deny !== undefined) return ran
 
@@ -1411,6 +1435,7 @@ export const register: Register = on => {
       await afterLeadTurn($, memory, e.turnId, e.answer)
       return next(e)
     }
+    if (memory.geminiAgents.has(e.agentId)) await endGeminiRun($, memory, e.agentId, e.reason, e.answer)
     const d = memory.dispatches.get(e.agentId)
     if (d) {
       await afterHelperRun($, memory, d, e.answer, e.reason === 'error')
@@ -1423,6 +1448,7 @@ export const register: Register = on => {
   // A run stopped or failed in the background may end without a turn of its own ending.
   on('agent.report', async ($, e, next) => {
     const result = await next(e)
+    if (memory.geminiAgents.has(e.agentId)) await endGeminiRun($, memory, e.agentId, e.status, e.text)
     const d = memory.dispatches.get(e.agentId)
     if (d && d.endedAt === null && !memory.followUps.has(e.agentId)) {
       d.endedAt = await $.clock.now()
@@ -1872,14 +1898,25 @@ async function spawnGemini(
   const model = pickGeminiModel(tier, g.models)
   if (!model) return refuse('No Gemini model is available on this account. Use a Claude helper.')
 
-  const home = await $.env.get('HOME')
-  const dir = `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${home}/.claude`}/model-router/gemini`
-  const briefPath = `${dir}/brief-${(await $.clock.now()).toString(36)}-${Math.random().toString(36).slice(2, 8)}.md`
+  const dir = await geminiDir($)
+  const runKey = `${(await $.clock.now()).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const briefPath = `${dir}/brief-${runKey}.md`
   await $.fs.write(briefPath, e.prompt)
 
-  const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath), model, e.prompt) })
+  // With the claude-overlay running here, the run shows in its panel, live where a python3 can filter agy's stream.
+  const overlay = await overlayDir($)
+  const agentsFile = overlay ? `${overlay}/agents/${agentFileName(runKey)}` : null
+  const python = agentsFile ? await geminiPython($, memory) : null
+  const stream = agentsFile && python ? { python, script: `${$.plugin.root}/scripts/agy_stream.py`, agentsFile } : null
+
+  const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath, stream), model, e.prompt) })
   if (result.deny !== undefined || result.agentId === undefined) return result
   memory.geminiRuns.set(result.agentId, tier)
+  const sessionId = await $.session.id()
+  const record = newRecord(sessionId, runKey, result.agentId, e.description || clip(e.prompt, 60), model, tier, await $.clock.now())
+  const run: GeminiRun = { record, file: agentsFile, briefPath, run: null, counted: false }
+  memory.geminiAgents.set(result.agentId, run)
+  await writeAgent($, run)
   await setGemini($, s => ({ ...s, runs: s.runs + 1 }))
   await noteLast($, e.description, tier, 'sent', `Gemini: ${labelOf(model)}`)
   $.ui.log(`↘ ${labelOf(model)} (Antigravity CLI) on "${clip(e.description, 50)}": ${verdict?.reason ?? 'sent by the lead'}`)
@@ -1887,15 +1924,165 @@ async function spawnGemini(
 }
 
 /** A Gemini run's tokens, priced at the Claude tier it stood in for: Claude usage not spent. */
-async function noteGeminiRun($: EngineInterface, tier: RouterTier, result: unknown): Promise<void> {
+const savedBy = (run: AgyRun, tier: RouterTier): number =>
+  costOf({ input_tokens: run.tokensIn, output_tokens: run.tokensOut, cache_read_input_tokens: run.cached, cache_creation_input_tokens: 0 }, tier)
+
+/** A helper's Bash call ended: when it was the agy run, count its tokens and show where it stands. */
+async function noteGeminiRun(
+  $: EngineInterface,
+  memory: Memory,
+  agentId: string,
+  tier: RouterTier,
+  result: unknown,
+  e: Record<string, unknown>,
+): Promise<void> {
   const out = result as { stdout?: string } | undefined
   const run = parseAgyRun(out?.stdout ?? '')
-  if (!run) return
-  const usd = costOf(
-    { input_tokens: run.tokensIn, output_tokens: run.tokensOut, cache_read_input_tokens: run.cached, cache_creation_input_tokens: 0 },
-    tier,
-  )
-  await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + usd }))
+  const tracked = memory.geminiAgents.get(agentId)
+  const isAgy = run !== null || (tracked !== undefined && isAgyCall(tracked, e))
+  if (!isAgy) return
+  if (run) await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + savedBy(run, tier) }))
+  if (!tracked) return
+  tracked.run = run ?? tracked.run
+  const r = tracked.record
+  if (run) r.tokens = tokensOf(run)
+  r.activity = !run
+    ? 'Gemini gave no result'
+    : run.status === 'SUCCESS'
+      ? 'Gemini finished: checking its work'
+      : `Gemini ended: ${run.status}`
+  r.updated = (await $.clock.now()) / 1000
+  await writeAgent($, tracked)
+}
+
+const isAgyCall = (tracked: GeminiRun, e: Record<string, unknown>): boolean =>
+  typeof e.command === 'string' && e.command.includes(tracked.briefPath)
+
+/** The helper starts the agy command: its row says Gemini is at work (the live filter takes over from there). */
+async function startGeminiCommand($: EngineInterface, memory: Memory, agentId: string, e: Record<string, unknown>): Promise<void> {
+  const tracked = memory.geminiAgents.get(agentId)
+  if (!tracked || !isAgyCall(tracked, e)) return
+  tracked.record.activity = `${tracked.record.model_label} is working`
+  tracked.record.updated = (await $.clock.now()) / 1000
+  await writeAgent($, tracked)
+}
+
+/** The helper's run ended (its turn, or a report of a run stopped or failed): final status, and the totals. */
+async function endGeminiRun(
+  $: EngineInterface,
+  memory: Memory,
+  agentId: string,
+  how: Parameters<typeof finalStatus>[1],
+  answer: string,
+): Promise<void> {
+  const tracked = memory.geminiAgents.get(agentId)
+  if (!tracked || tracked.counted) return
+  tracked.counted = true
+  const r = tracked.record
+  r.status = finalStatus(tracked.run, how, answer)
+  r.activity = finalActivity(r.status, tracked.run, answer)
+  const now = await $.clock.now()
+  r.updated = now / 1000
+  await writeAgent($, tracked)
+  try {
+    await addUsage($, r.session_id, now, tracked.run, tracked.run ? savedBy(tracked.run, r.tier) : 0, r.status === 'failed')
+    await writeGeminiCard($)
+  } catch (error) {
+    $.ui.log(`model-router: Gemini totals not written (${String(error)})`, { to: 'debug' })
+  }
+}
+
+/** The home folder: HOME, or USERPROFILE on Windows. */
+async function homeDir($: EngineInterface): Promise<string | null> {
+  return (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) || null
+}
+
+/** Where the Gemini helper keeps its briefs and totals. */
+async function geminiDir($: EngineInterface): Promise<string> {
+  return `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${await homeDir($)}/.claude`}/model-router/gemini`
+}
+
+/** The claude-overlay's folder (always under the home folder), or null when the overlay is not installed. */
+async function overlayDir($: EngineInterface): Promise<string | null> {
+  const home = await homeDir($)
+  if (!home) return null
+  const dir = `${home}/.claude/overlay`
+  try {
+    return (await $.fs.exists(dir)) ? dir : null
+  } catch {
+    return null
+  }
+}
+
+/** A python3 for the live filter, looked for once per session; null on Windows or when there is none. */
+async function geminiPython($: EngineInterface, memory: Memory): Promise<string | null> {
+  if (memory.geminiPython !== undefined) return memory.geminiPython
+  memory.geminiPython = null
+  try {
+    if (canStream((await $.session.machine()).sysname)) {
+      const found = await $.process.run(FIND_PYTHON, { timeoutMs: 10_000 })
+      const path = found.stdout.trim().split('\n').pop()?.trim() ?? ''
+      if (found.exitCode === 0 && path.startsWith('/')) memory.geminiPython = path
+    }
+  } catch {
+    // no python: the run shows without live steps
+  }
+  return memory.geminiPython
+}
+
+/** Writes the run's file for the overlay. Never fails the run. */
+async function writeAgent($: EngineInterface, run: GeminiRun): Promise<void> {
+  if (!run.file) return
+  try {
+    await $.fs.write(run.file, JSON.stringify(run.record))
+  } catch (error) {
+    $.ui.log(`model-router: overlay file not written (${String(error)})`, { to: 'debug' })
+  }
+}
+
+/** One more run in this session's totals file. */
+async function addUsage(
+  $: EngineInterface,
+  sessionId: string,
+  now: number,
+  run: AgyRun | null,
+  savedUsd: number,
+  isFailed: boolean,
+): Promise<void> {
+  const path = `${await geminiDir($)}/usage/${sessionId.replace(/[^A-Za-z0-9_-]/g, '-')}.json`
+  let file: UsageFile | null = null
+  try {
+    file = readUsage(await $.fs.read(path))
+  } catch {
+    file = null
+  }
+  await $.fs.write(path, JSON.stringify(addRun(file, sessionId, dayOf(now), now, run, savedUsd, isFailed)))
+}
+
+/** The overlay's "Gemini" card from every session's totals of the last 30 days; nothing without the overlay or runs. */
+async function writeGeminiCard($: EngineInterface): Promise<void> {
+  const overlay = await overlayDir($)
+  if (!overlay) return
+  const dir = `${await geminiDir($)}/usage`
+  const now = await $.clock.now()
+  let entries: Awaited<ReturnType<EngineInterface['fs']['list']>> = []
+  try {
+    entries = await $.fs.list(dir)
+  } catch {
+    return
+  }
+  const files: UsageFile[] = []
+  for (const f of entries) {
+    if (f.kind !== 'file' || !f.name.endsWith('.json') || now - (f.mtimeMs || now) > 31 * 86_400_000) continue
+    try {
+      const u = readUsage(await $.fs.read(`${dir}/${f.name}`))
+      if (u) files.push(u)
+    } catch {
+      // a file being written: next time
+    }
+  }
+  const card = buildUsageCard(files, await $.session.id(), now)
+  if (card) await $.fs.write(`${overlay}/addons/${CARD_ID}.json`, JSON.stringify(card))
 }
 
 async function geminiCommand($: EngineInterface, memory: Memory, sub: string): Promise<string> {
