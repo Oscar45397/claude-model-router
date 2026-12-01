@@ -92,6 +92,7 @@ export function readStats(v: unknown): RouterStats {
     raised: num(s.raised),
     refused: num(s.refused),
     reused: num(s.reused),
+    advised: num(s.advised),
     savedUsd: num(s.savedUsd),
     spentUsd: num(s.spentUsd),
     savedByTier: tiersOf(s.savedByTier),
@@ -99,7 +100,7 @@ export function readStats(v: unknown): RouterStats {
   }
 }
 
-const MOVE_KINDS = new Set(['took-over', 'raised', 'suggested', 'expert', 'refused'])
+const MOVE_KINDS = new Set(['took-over', 'raised', 'suggested', 'expert', 'refused', 'advised'])
 
 function readMove(v: unknown): RouterMove | null {
   if (typeof v !== 'object' || v === null) return null
@@ -202,6 +203,7 @@ function sessionRow(r: RouterSessionRecord, isThis: boolean, now: number, withTi
   const tiers = tierCounts(r.stats.byTier)
   parts.push(`${plural(r.stats.sent, 'helper')}${withTitle && tiers ? ` (${tiers})` : ''}`)
   if (withTitle && r.stats.raised > 0) parts.push(`${r.stats.raised} moved up`)
+  if (withTitle && r.stats.advised > 0) parts.push(`${plural(r.stats.advised, 'question')} to a stronger model`)
   parts.push(r.stats.savedUsd >= 0 ? `saved ${formatUsd(r.stats.savedUsd)}` : `cost ${formatUsd(-r.stats.savedUsd)} more`)
   if (mark === '●') parts.push(`${r.running} running`)
   return `  ${mark} ${when.padEnd(13)} ${parts.join(' · ')}`
@@ -251,6 +253,7 @@ export function summaryText(i: SummaryInput): string {
           ...(s.reused > 0 ? [`${plural(s.reused, 'follow-up')} reused`] : []),
           ...(s.raised > 0 ? [`${s.raised} moved up`] : []),
         ]
+  if (s.advised > 0) counts.push(`${plural(s.advised, 'question')} to a stronger model`)
   const lines = [`Helpers this session: ${counts.join(' · ')}`]
   const money = moneyLine(s, i.lead)
   if (money) lines.push(money)
@@ -271,7 +274,7 @@ export function summaryText(i: SummaryInput): string {
   const st = i.settings
   lines.push(
     '',
-    `Helpers ${st.enabled ? 'on' : 'off'}${i.lead ? ` (${LABEL[i.lead]} lead)` : ''} · expert ${st.upTo ? `up to ${LABEL[st.upTo]}` : 'off'} · effort ${st.effort} · ${plural(i.lessonCount, 'lesson')} learned`,
+    `Helpers ${st.enabled ? 'on' : 'off'}${i.lead ? ` (${LABEL[i.lead]} lead)` : ''} · expert ${st.upTo ? `up to ${LABEL[st.upTo]}` : 'off'} · advisor ${st.advisor ? 'on' : 'off'} · effort ${st.effort} · ${plural(i.lessonCount, 'lesson')} learned`,
     '/router sessions · /router moves · /router-ask <question> about a move up · /router status for settings',
   )
   return lines.join('\n')

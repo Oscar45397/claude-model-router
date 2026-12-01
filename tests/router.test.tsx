@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
 import {
@@ -17,7 +18,7 @@ import {
 } from '../hooks/learn'
 import { costOf } from '../hooks/pricing'
 import { isFailedResend, pickHelper, samePath, touchOf } from '../hooks/reuse'
-import { actionOf, commandKey, errorSignature, newActionLog, noteAction, struggleOf } from '../hooks/struggle'
+import { actionOf, commandKey, errorSignature, failuresOf, newActionLog, noteAction, struggleOf } from '../hooks/struggle'
 import type { ReuseCandidate } from '../hooks/reuse'
 
 const OPUS = 'claude-opus-5-5'
@@ -55,12 +56,22 @@ type Seen = {
   /** What Haiku is asked when it explains, and what it answers. */
   explained: { system: string; prompt: string }[]
   explainReply: string
+  /** What the advisor is asked, on which model, and what it answers. */
+  advised: { model: string; prompt: string }[]
+  adviceReply: string
+  /** Tools the mod registered, and prompts it submitted. */
+  tools: string[]
+  prompts: string[]
 }
 
 const BY_HAND = {
   origin: { kind: 'composer' },
   presentation: { isFullscreen: false, columns: 100 },
 } as const
+
+/** Stored settings: the takeover tests run with the advisor off, the advisor's own tests turn it on. */
+const SETTINGS = { enabled: true, routeGeneral: true, classifier: 'ai', upTo: null, effort: 'balanced', advisor: false }
+const WITH_ADVISOR = { settings: { ...SETTINGS, advisor: true } }
 
 /** Hooks beneath the mod that stand for the engine. */
 function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Record<string, unknown> = {}): Seen {
@@ -84,9 +95,13 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     agents: [],
     explained: [],
     explainReply: 'Needed: `npm test fail` failed the same way 3 times with nothing working in between.',
+    advised: [],
+    adviceReply: 'The format string uses MM for minutes; use mm. Then rerun npm test.',
+    tools: [],
+    prompts: [],
   }
   let agents = 0
-  mock.store(on, stored)
+  mock.store(on, { settings: SETTINGS, ...stored })
   clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'router' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -131,7 +146,10 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     seen.modelSwitches.push(e.args)
     return { text: `Model set to ${e.args}` }
   })
-  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('prompt.submit', (_, e) => {
+    if (e.origin.kind === 'plugin') seen.prompts.push(e.text)
+    return { text: e.text }
+  })
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/test' : undefined }))
   on('session.id', () => ({ value: seen.sessionId }))
   on('session.cwd', () => ({ value: '/home/test/projects/demo' }))
@@ -153,14 +171,22 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
   }))
   on('model.complete', (_, e) => {
     const isExplain = typeof e.system === 'string' && e.system.startsWith('You explain')
+    const isAdvice = typeof e.system === 'string' && e.system.startsWith('You advise')
     if (isExplain) seen.explained.push({ system: String(e.system), prompt: String(e.prompt) })
+    if (isAdvice) seen.advised.push({ model: e.model, prompt: String(e.prompt) })
     return {
-    value: {
-      isAnswered: true,
-      text: isExplain ? seen.explainReply : seen.reply,
-      usage: { input_tokens: 400, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-    },
-  }
+      value: {
+        isAnswered: true,
+        text: isExplain ? seen.explainReply : isAdvice ? seen.adviceReply : seen.reply,
+        usage: isAdvice
+          ? { input_tokens: 3_000, output_tokens: 800, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+          : { input_tokens: 400, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    }
+  })
+  on('tool.register', (_, e) => {
+    seen.tools.push(e.name)
+    return { value: { tool: `mcp__model-router__${e.name}` } }
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.step', async function* (_, e) {
@@ -1182,7 +1208,7 @@ describe('/router summary', () => {
     expect(text).toMatch(/Est\. saved \$0\.\d+: helpers cost \$0\.\d+ where Opus would have cost ~\$0\.\d+/)
     expect(text).toContain('Where the savings went')
     expect(text).toMatch(/Haiku +█+ +100% +saved \$0\.\d+ · 1 helper · ~\d+k tokens/)
-    expect(text).toContain('Helpers on (Opus lead) · expert off · effort balanced')
+    expect(text).toContain('Helpers on (Opus lead) · expert off · advisor off · effort balanced')
     expect(text).toContain('/router-ask')
     expect(text.split('\n').length).toBeLessThan(15)
   })
@@ -1366,5 +1392,197 @@ describe('/router-ask', () => {
     await ui.press({ key: 'router-dismiss' })
     expect(await ui.find({ type: 'Text', text: /Doubtful/ })).toBeUndefined()
     await ui.unmount()
+  })
+})
+
+type CallArgs = Parameters<Engine['tool']['call']>[0]
+
+/** One failing build, by a helper (`agentId`) or the lead; resolves the context the model reads after it. */
+async function failOnce($: Engine, agentId?: string): Promise<readonly string[]> {
+  const ran = await $.tool.call({ tool: 'Bash', command: 'npm test fail', ...(agentId ? { agentId } : {}) } as CallArgs)
+  return (ran as { context?: readonly string[] }).context ?? []
+}
+
+/** A call of the ask tool; resolves what the model reads. */
+async function askTool($: Engine, input: Record<string, string>, agentId?: string): Promise<string> {
+  const ran = await $.tool.call({ tool: ASK_TOOL, ...input, ...(agentId ? { agentId } : {}) } as CallArgs)
+  return String((ran as { result?: unknown }).result ?? '')
+}
+
+async function helperStep($: Engine, turnId: string, index: number, model: string, agentId: string): Promise<void> {
+  const stream = $.turn.step({ turnId, index, model, messageCount: 2, agentId })
+  for await (const _ of stream) {
+    // the stand-in yields no chunks
+  }
+  await stream.result
+}
+
+const HAIKU = 'claude-haiku-5-5'
+
+describe('the advisor', () => {
+  test('a helper asks with the ask tool: the lead model answers from its question and the notes, and the helper keeps the task', async ($, on) => {
+    const seen = engine(on, OPUS, undefined, WITH_ADVISOR)
+    const spawn = spawnFor(seen)
+    await start($)
+    expect(seen.tools).toContain('ask')
+
+    const id = await spawn($, QUICK, 'Fix the date parser in src/date.ts so the test passes')
+    await $.turn.start({ text: 'brief', turnId: 'h-ask', agentId: id })
+    await failOnce($, id)
+    const answer = await askTool($, { question: 'Is the timezone or the format wrong?', tried: 'ran npm test twice' }, id)
+
+    expect(answer).toContain('Opus answers')
+    expect(answer).toContain(seen.adviceReply)
+    expect(seen.advised).toHaveLength(1)
+    expect(seen.advised[0]?.model).toBe('opus')
+    const prompt = seen.advised[0]?.prompt ?? ''
+    expect(prompt).toContain('A Haiku helper asks:')
+    expect(prompt).toContain('Question: Is the timezone or the format wrong?')
+    expect(prompt).toContain('What it tried: ran npm test twice')
+    expect(prompt).toContain('Fix the date parser in src/date.ts')
+    expect(prompt).toContain('error: build failed')
+    expect(prompt).toContain('Files it has open: src/date.ts')
+
+    // The helper keeps its task, on its own model.
+    await helperStep($, 'h-ask', 0, HAIKU, id)
+    expect(seen.stepModels.at(-1)).toBe(HAIKU)
+    expect(await router($, '')).toContain('1 question to a stronger model')
+    const moves = await router($, 'moves')
+    expect(moves).toContain('Haiku → Opus')
+    expect(moves).toContain('rule: the Haiku helper asked: "Is the timezone or the format wrong?"')
+    expect(moves).toContain(`advice: ${seen.adviceReply}`)
+  })
+
+  test('stuck the first time, the router asks before handing over; stuck again after the advice, the next tier takes over', async ($, on) => {
+    const seen = engine(on, OPUS, undefined, WITH_ADVISOR)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, QUICK, 'Fix the flaky date parser test in src/date.ts')
+    await $.turn.start({ text: 'brief', turnId: 'h-stuck', agentId: id })
+
+    expect(await failOnce($, id)).toHaveLength(0)
+    expect(await failOnce($, id)).toHaveLength(0)
+    const context = await failOnce($, id)
+    expect(context).toHaveLength(1)
+    expect(context[0]).toContain('so it asked Opus before moving this to a stronger model')
+    expect(context[0]).toContain(seen.adviceReply)
+    expect(context[0]).toContain('If you are still stuck, a stronger model takes over.')
+    expect(seen.advised[0]?.prompt).toContain('looks stuck, so the router asks for it')
+
+    // A fresh chance on Haiku: no takeover.
+    await helperStep($, 'h-stuck', 0, HAIKU, id)
+    expect(seen.stepModels.at(-1)).toBe(HAIKU)
+
+    // Stuck again: no second question, and Sonnet takes over.
+    for (let i = 0; i < 3; i += 1) expect(await failOnce($, id)).toHaveLength(0)
+    expect(seen.advised).toHaveLength(1)
+    await helperStep($, 'h-stuck', 1, HAIKU, id)
+    expect(seen.stepModels.at(-1)).toBe('sonnet')
+    expect(seen.logs.some(l => l.includes("still after Opus's advice), so Sonnet takes over"))).toBe(true)
+
+    const moves = await router($, 'moves')
+    expect(moves).toMatch(/1\. .*Haiku → Sonnet .*\(a stuck helper handed over mid-run\)/)
+    expect(moves).toContain("the router asked Opus first, when `npm test fail` failed 3 times the same way")
+    expect(moves).toMatch(/2\. .*Haiku → Opus .*\(a stronger model was asked for a decision; the work stayed on the cheaper model\)/)
+  })
+
+  test('at most two questions a run; off, or nothing above, the tool says so', async ($, on) => {
+    const seen = engine(on, OPUS, undefined, WITH_ADVISOR)
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, WORKER, 'Add a retry to the uploader in src/upload.ts')
+    await $.turn.start({ text: 'brief', turnId: 'h-limit', agentId: id })
+
+    expect(await askTool($, { question: 'Backoff or a fixed delay?' }, id)).toContain('Opus answers')
+    expect(await askTool($, { question: 'Retry on 4xx too?' }, id)).toContain('Opus answers')
+    expect(await askTool($, { question: 'And the timeout?' }, id)).toContain('You have asked 2 times on this task, the limit')
+    expect(await askTool($, { tried: 'no question' }, id)).toContain('Put the decision or problem in "question"')
+    expect(seen.advised).toHaveLength(2)
+
+    // The Opus lead has nothing above it unless the expert tier allows Fable.
+    await leadTurn($, 'Refactor the queue', { calls: 0 })
+    await $.turn.start({ text: 'Refactor the queue', turnId: 'lead-ask' })
+    expect(await askTool($, { question: 'Which queue design?' })).toContain(
+      'You run on Opus, the strongest model the router may ask (/router up fable lets it ask Fable)',
+    )
+
+    await router($, 'advisor off')
+    const other = await spawn($, QUICK, 'Fix the typo in README.md line 3')
+    expect(await askTool($, { question: 'Which spelling?' }, other)).toContain('The advisor is off')
+    expect(seen.advised).toHaveLength(2)
+    expect(await router($, 'status')).toContain('advisor: off')
+  })
+
+  test('a Sonnet lead stuck once asks Opus instead of being told to switch; stuck again after it, the suggestion comes', async ($, on) => {
+    const seen = engine(on, SONNET, undefined, WITH_ADVISOR)
+    await start($)
+    await leadTurn($, 'Fix the race in the cache', { calls: 6, failed: 3 })
+
+    expect(seen.advised).toHaveLength(1)
+    expect(seen.advised[0]?.model).toBe('opus')
+    expect(seen.advised[0]?.prompt).toContain('The lead (Sonnet) looks stuck')
+    expect(seen.toasts).toHaveLength(0)
+
+    // Stuck again after the advice: plainly stuck, so the suggestion shows.
+    await leadTurn($, 'Fix the stale reads in the cache', { calls: 8, failed: 6 })
+    expect(seen.advised).toHaveLength(2)
+    expect(seen.toasts.some(t => t.includes('Sonnet looks stuck'))).toBe(true)
+    expect(seen.logs.some(l => l.includes("even after Opus's advice"))).toBe(true)
+  })
+
+  test('the suggestion offers to ask first; the answer goes to the lead and the suggestion goes away', async ($, on) => {
+    const seen = engine(on, SONNET, undefined, WITH_ADVISOR)
+    await start($)
+    await leadTurn($, 'Fix the login redirect loop')
+    await leadTurn($, "it's still broken")
+    await leadTurn($, 'still not working, same error')
+    expect(seen.toasts.some(t => t.includes('A stronger model is suggested'))).toBe(true)
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    await ui.press({ key: 'router-ask-first' })
+    expect(seen.advised).toHaveLength(1)
+    expect(seen.advised[0]?.prompt).toContain('Fix the login redirect loop')
+    expect(seen.prompts).toHaveLength(1)
+    expect(seen.prompts[0]).toContain("Opus's advice on \"Fix the login redirect loop\"")
+    expect(seen.prompts[0]).toContain(seen.adviceReply)
+    expect(await ui.find({ type: 'Text', text: /looks stuck/ })).toBeUndefined()
+    await ui.unmount()
+
+    // The advice turn goes on with the same task and is no retry.
+    const next = await leadTurn($, seen.prompts[0] ?? '', { calls: 1 })
+    expect(next).toBeDefined()
+    expect((await router($, 'moves')).includes('the person asked Opus from the suggestion')).toBe(true)
+  })
+
+  test('an Opus lead gets no ask-first button and no ask paragraph; a Sonnet lead gets both', async ($, on) => {
+    engine(on, SONNET, undefined, WITH_ADVISOR)
+    await start($)
+    const sonnet = await compose($, SONNET, ['Agent', 'Bash'])
+    const text = sonnet.sections.map(s => s.text).join('\n')
+    expect(text).toContain(`call ${ASK_TOOL} first: Opus answers`)
+    expect(text).toContain('after a real attempt and a question to Opus')
+
+    const opus = await compose($, OPUS, ['Agent', 'Bash'])
+    expect(opus.sections.map(s => s.text).join('\n')).not.toContain(`call ${ASK_TOOL} first`)
+  })
+
+  test('pieces: whom each model asks, and the failures it reads', () => {
+    expect(advisorTier('haiku', 'opus', null)).toBe('opus')
+    expect(advisorTier('sonnet', 'opus', null)).toBe('opus')
+    expect(advisorTier('haiku', 'sonnet', null)).toBe('sonnet')
+    expect(advisorTier('sonnet', 'sonnet', null)).toBe('opus')
+    expect(advisorTier('opus', 'opus', null)).toBeNull()
+    expect(advisorTier('opus', 'opus', 'fable')).toBe('fable')
+    expect(advisorTier('haiku', 'fable', null)).toBe('fable')
+    expect(advisorTier('fable', 'fable', null)).toBeNull()
+
+    const log = newActionLog()
+    const failed = actionOf(
+      { tool: 'Bash', command: 'npm test' },
+      { isError: true, text: 'FAIL src/date.test.ts\nExpected 10:05, got 10:00' },
+    )
+    if (failed) noteAction(log, failed)
+    expect(failuresOf(log, 2)).toEqual(['--- `npm test` ---\nFAIL src/date.test.ts\nExpected 10:05, got 10:00'])
+    expect(actionOf({ tool: ASK_TOOL, question: 'q' }, { result: 'a' })).toBeNull()
   })
 })

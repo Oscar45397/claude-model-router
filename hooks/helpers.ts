@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { EffortLevel, EffortPreset, HelperRole, RouterTier } from '../types'
 import { LABEL, rank } from './classify'
+import { ASK_TOOL } from './advise'
 import { FAMILY, timesCheaper } from './pricing'
 
 export type HelperSpec = Parameters<EngineInterface['agent']['register']>[0]
@@ -54,6 +55,9 @@ export function effortFor(role: HelperRole, tier: RouterTier, preset: EffortPres
 /** A helper ends its report with this line when it could not finish. */
 export const HANDOFF = /^\s*HANDOFF:\s*(.+)$/im
 
+/** What a helper is told about the advisor; the tool answers when the advisor is off. */
+const ASK_LINE = `If the same error keeps coming back, or you face a decision you are not sure of, call ${ASK_TOOL} with the question, the exact error and what you tried: a stronger model answers and you carry on. Use it before handing the task back, and at most twice.`
+
 const QUICK_FIX_PROMPT = `You are a quick-fix helper working for a lead agent. You get one small, precisely described change in a codebase, or a short list of them: a typo, a rename, a string, number or color change, an import, a few-line edit, or one obvious command.
 
 How to work:
@@ -62,6 +66,7 @@ How to work:
 - If the task turns out bigger or less clear than described, or you cannot find what to change, stop. Do not guess.
 
 Reply in at most three lines per change: what you changed (file and line) and the result of any check.
+${ASK_LINE}
 If you could not finish, make your last line: HANDOFF: <one-line reason>`
 
 const WORKER_PROMPT = `You are a worker helper for a lead agent. You get one routine, well-scoped task in a codebase: a small feature, a bug with a known cause, tests for existing code, or edits across a few files.
@@ -72,6 +77,7 @@ How to work:
 - Verify your work the way the brief says, or with the project's tests or build when it says nothing.
 
 Reply briefly: what you changed (files), how you checked it, and anything the lead should know.
+${ASK_LINE}
 If you could not finish, make your last line: HANDOFF: <one-line reason>`
 
 const EXPERT_PROMPT = `You are an expert helper for a lead agent that runs on a cheaper model. You get the hardest part of its work: an unclear failure, a tricky design decision, a security or concurrency problem, an algorithm it is unsure of.
@@ -137,6 +143,7 @@ export function delegationSection(
   isBackground: boolean,
   upTo: RouterTier | null = null,
   canDelegate = true,
+  advisor: RouterTier | null = null,
 ): string | null {
   const cheap: string[] = []
   if (!canDelegate) {
@@ -153,7 +160,7 @@ export function delegationSection(
   }
   const hasExpert = canDelegate && upTo !== null && rank(upTo) > rank(lead)
   const canAskStronger = rank(lead) < rank('fable')
-  if (cheap.length === 0 && !hasExpert && !canAskStronger) return null
+  if (cheap.length === 0 && !hasExpert && !canAskStronger && !advisor) return null
 
   const parallel = isBackground
     ? 'Helpers run in the background: send independent ones together, keep working on the hard part, and read their reports as they come back.'
@@ -179,8 +186,11 @@ Leave the Agent tool's model and effort unset for these helpers: the router pick
 Before you tell the user something is done, check the helper's report, and the diff when it matters. A report that ends with a HANDOFF line means the helper could not finish: do it yourself or send it to a stronger helper.
 A follow-up on files a helper just worked on may be passed to that helper instead of a new one, since it still has them loaded: the Agent call then says so, and the report comes back as usual. When you send work again because a helper got it wrong, say so in the brief, so it goes to a stronger helper instead.`)
   }
+  if (advisor) {
+    parts.push(`When you are stuck (the same error keeps coming back, an approach is not converging) or face a decision you are not confident about, call ${ASK_TOOL} first: ${LABEL[advisor]} answers from your question, the exact error and the lines you include, and you carry on with the task yourself. It costs a few cents, far less than moving the session to a stronger model. At most two questions per turn; never for routine steps.`)
+  }
   if (canAskStronger) {
-    parts.push(`If, after a real attempt, part of the work is beyond what you can do reliably, say what you tried and what specifically is beyond you, and end your message with the line "Stronger model suggested: <that reason>". The user then sees a suggestion to move up a model. Being more capable is not a reason on its own: most tasks do not need a stronger model, so only do this when you have tried and are stuck.`)
+    parts.push(`If, after a real attempt${advisor ? ` and a question to ${LABEL[advisor]}` : ''}, part of the work is beyond what you can do reliably, say what you tried and what specifically is beyond you, and end your message with the line "Stronger model suggested: <that reason>". The user then sees a suggestion to move up a model. Being more capable is not a reason on its own: most tasks do not need a stronger model, so only do this when you have tried and are stuck.`)
   }
 
   return parts.join('\n\n')
