@@ -33,7 +33,7 @@ import {
 } from './classify'
 import type { Hint, Judgement, Verdict } from './classify'
 import {
-  FIND_AGY,
+  findAgyArgv,
   FIND_PYTHON,
   GEMINI_TYPE,
   INSTALL_COMMAND,
@@ -1843,7 +1843,7 @@ function checkGemini($: EngineInterface, memory: Memory): Promise<void> {
   const run = (async () => {
     try {
       await setGemini($, g => ({ ...g, status: g.status === 'unknown' ? 'checking' : g.status }))
-      const found = await $.process.run(FIND_AGY, { timeoutMs: 15_000 })
+      const found = await $.process.run(findAgyArgv((await $.session.machine()).sysname), { timeoutMs: 15_000 })
       const path = found.stdout.trim().split('\n').pop()?.trim() ?? ''
       if (found.exitCode !== 0 || path === '') {
         await setGemini($, g => ({ ...g, status: 'missing', path: null, models: [], error: null }))

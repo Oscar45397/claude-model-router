@@ -81,6 +81,24 @@ export const FIND_AGY = [
   'command -v agy 2>/dev/null || { [ -x "$HOME/.local/bin/agy" ] && echo "$HOME/.local/bin/agy"; }',
 ]
 
+/**
+ * Finds `agy` on Windows, where `/bin/sh` may not exist: the PATH first (as
+ * the app saw it at launch), then where the installers put it.
+ */
+export const FIND_AGY_WINDOWS = [
+  'powershell',
+  '-NoProfile',
+  '-Command',
+  "$c = Get-Command agy -ErrorAction SilentlyContinue; if ($c) { $c.Source; exit 0 }; " +
+    "foreach ($p in @(\"$env:LOCALAPPDATA/agy/bin/agy.exe\", \"$env:USERPROFILE/.local/bin/agy.exe\")) { if (Test-Path $p) { $p; exit 0 } }; exit 1",
+]
+
+/** The command that finds `agy` on this system. */
+export function findAgyArgv(system: string): string[] {
+  const s = system.toLowerCase()
+  return s.includes('windows') || s.includes('win32') || s.includes('mingw') ? FIND_AGY_WINDOWS : FIND_AGY
+}
+
 export const INSTALL_URL = 'https://antigravity.google/docs/cli/install'
 
 /** The official installer for this system, or null where there is none to run. */

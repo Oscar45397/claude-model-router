@@ -5,7 +5,7 @@ import type { On } from 'claude-code'
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
-import { agyCommand, canStream, installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { agyCommand, canStream, findAgyArgv, installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
 import { addRun, buildUsageCard, dayOf, finalActivity, finalStatus, readUsage } from '../hooks/gemini-overlay'
 import {
   addLesson,
@@ -1457,6 +1457,8 @@ describe('Gemini helper (Antigravity CLI)', () => {
     expect(parseAgyRun('error: not signed in')).toBeNull()
     expect(installArgv('Darwin')?.join(' ')).toContain('https://antigravity.google/cli/install.sh')
     expect(installArgv('Windows_NT')?.join(' ')).toContain('install.ps1')
+    expect(findAgyArgv('Windows_NT')[0]).toBe('powershell')
+    expect(findAgyArgv('Darwin')[0]).toBe('/bin/sh')
   })
 
   test('when agy is installed, the lead is told about the Gemini helper', async ($, on) => {
