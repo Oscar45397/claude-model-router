@@ -18,6 +18,8 @@ export type RouterSettings = {
   /** The tier the expert helper runs on, which may be above the lead; null keeps every helper at or below the lead. */
   upTo: 'opus' | 'fable' | null
   effort: EffortPreset
+  /** Whether a cheaper model may ask a stronger one for a decision (the `ask` tool, and the router asking before a takeover). */
+  advisor: boolean
   /** Offer the Gemini helper (Antigravity CLI) when it is installed. On by default. */
   gemini: boolean
 }
@@ -38,7 +40,15 @@ export type GeminiState = {
   savedUsd: number
 }
 
-export type HelperOutcome = 'sent' | 'raised' | 'escalated' | 'handed-back' | 'struggled' | 'refused' | 'reused'
+export type HelperOutcome =
+  | 'sent'
+  | 'raised'
+  | 'escalated'
+  | 'handed-back'
+  | 'struggled'
+  | 'refused'
+  | 'reused'
+  | 'advised'
 
 /** The helper the router touched last, for the band above the prompt. */
 export type RouterLast = {
@@ -61,9 +71,11 @@ export type RouterStats = {
   refused: number
   /** Follow-ups passed to a finished helper that had their files loaded, instead of a new helper. */
   reused: number
-  /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they and the router's Haiku calls cost. */
+  /** Questions put to a stronger model, by a helper, the lead or the router, while the work stayed put. */
+  advised: number
+  /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they, the router's Haiku calls and the advisor cost. */
   savedUsd: number
-  /** What the helpers and the router's own Haiku calls cost, at list prices. */
+  /** What the helpers, the router's own Haiku calls and the advisor cost, at list prices. */
   spentUsd: number
   /** Of savedUsd, what each tier's helpers saved; negative for an expert above the lead. */
   savedByTier: TierNumbers
@@ -77,9 +89,9 @@ export type RouterMove = {
   /**
    * `took-over`: a stuck helper handed over mid-run. `raised`: a helper started a tier up.
    * `suggested`: a stronger model was suggested. `expert`: the reviewer let an expert run.
-   * `refused`: the reviewer did not.
+   * `refused`: the reviewer did not. `advised`: a stronger model was asked for a decision and the work stayed put.
    */
-  kind: 'took-over' | 'raised' | 'suggested' | 'expert' | 'refused'
+  kind: 'took-over' | 'raised' | 'suggested' | 'expert' | 'refused' | 'advised'
   /** The task, as the lead described it. */
   task: string
   from: RouterTier | null

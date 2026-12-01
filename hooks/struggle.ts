@@ -28,8 +28,10 @@ export const WINDOW_FAILURES = 5
 /** Tools whose calls change or run something. Connector tools count too, except the app's own. */
 const DOING_TOOLS = new Set(['Bash', 'PowerShell', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 
+// The router's own ask tool is a question, not an action.
 const isDoingTool = (tool: string): boolean =>
-  DOING_TOOLS.has(tool) || (tool.startsWith('mcp__') && !tool.startsWith('mcp__ccd_'))
+  DOING_TOOLS.has(tool) ||
+  (tool.startsWith('mcp__') && !tool.startsWith('mcp__ccd_') && !tool.startsWith('mcp__model-router__'))
 
 /** Refusals by the harness or the person, not failures of the model: matched at the start of the error only. */
 const NOT_THE_MODEL = [
@@ -86,7 +88,17 @@ export function errorSignature(text: string): string {
     .slice(0, 120)
 }
 
-export type Action = { key: string; label: string; isFailure: boolean; signature: string }
+export type Action = {
+  key: string
+  label: string
+  isFailure: boolean
+  signature: string
+  /** What a failure printed, cut short: what an advisor reads. */
+  detail?: string
+}
+
+/** How much of a failure's output is kept for the advisor. */
+const DETAIL_CHARS = 800
 
 type CallInput = { tool: string } & Record<string, unknown>
 type CallOutput = { deny?: string; isError?: true; isReadOnly?: true; text?: string; result?: unknown }
@@ -112,7 +124,8 @@ export function actionOf(e: CallInput, ran: CallOutput): Action | null {
     label = e.tool.replace(/^mcp__[^_]+__/, '')
   }
   const isFailure = ran.isError === true
-  return { key, label, isFailure, signature: isFailure ? errorSignature(text) : '' }
+  if (!isFailure) return { key, label, isFailure, signature: '' }
+  return { key, label, isFailure, signature: errorSignature(text), detail: clip(text.trim(), DETAIL_CHARS) }
 }
 
 /** What the router keeps about one loop's recent actions. */
@@ -158,6 +171,14 @@ export function factsOf(log: ActionLog): string[] {
     facts.push(`last ${log.last.length}: ${log.last.map(a => `${a.isFailure ? '✗' : '✓'} ${clip(a.label, 40)}`).join(' · ')}`)
   }
   return facts
+}
+
+/** The latest `count` failures with what they printed, oldest first: what an advisor reads. */
+export function failuresOf(log: ActionLog, count: number): string[] {
+  return log.last
+    .filter(a => a.isFailure)
+    .slice(-count)
+    .map(a => `--- ${a.label} ---\n${a.detail || a.signature || '(no output)'}`)
 }
 
 export type Struggle = {

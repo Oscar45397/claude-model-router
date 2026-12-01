@@ -81,6 +81,8 @@ Only actions that change or run something are judged: shell commands, edits and 
 
 Fixing one compile error after another, with edits that work in between, is progress and not a struggle. A helper that was stuck is judged afresh on the tier that takes over, and a continued helper is judged afresh on each run.
 
+With the advisor on (the default), the first time a helper is stuck on a tier the router asks a stronger model for it before anything moves up (see [Asking a stronger model instead of moving up](#asking-a-stronger-model-instead-of-moving-up)). The next tier takes over only if the helper gets stuck again after the advice.
+
 Before 0.5.0, a helper was also taken over after 15 steps on Haiku or 35 on Sonnet, and that taught a lesson. Those lessons are dropped when they load.
 
 ### Follow-ups go to the helper that has the files
@@ -119,6 +121,20 @@ A helper that fails at the highest tier it may use (a `HANDOFF:` or getting stuc
 
 A line above the prompt shows helpers per model, how many are running, estimated savings and lessons learned, with an Off button.
 
+### Asking a stronger model instead of moving up
+
+A cheaper model often needs one decision from a stronger model, not the stronger model doing the whole task. The advisor gives it that decision, and the task stays where it is:
+
+- **The `ask` tool**: a helper, or a lead below Opus, calls `ask` with its question, the exact error and what it tried. The router adds what it saw: the brief, the actions that failed and what they printed, and the files the helper has open. It sends that to a stronger model, which answers with a decision and next steps, and the helper carries on on its own model.
+- **Ask before handing over**: the first time a helper gets stuck on a tier, the router asks the stronger model itself and puts the answer after the failing result. The helper then gets a fresh chance on its tier. Only if it gets stuck again does the next tier take over, and being stuck again after the advice counts as plainly stuck. A lead below Opus that gets stuck is asked for in the same way before any suggestion to switch models.
+- **Ask first, from the suggestion**: when the band suggests a stronger model to a lead below Opus, an **Ask Opus first** button sends the question and passes the answer to the lead as a message.
+
+Whom it asks: the lead's model when that is stronger than the one asking, otherwise the next tier up. It never asks above Opus unless `/router up fable` allows Fable, so an Opus lead's own questions go nowhere by default, while its Haiku and Sonnet helpers ask Opus.
+
+The stronger model reads a few thousand tokens, not the whole conversation, so a question to Opus costs about $0.03 to $0.05. A takeover of a Haiku helper with 40K tokens of context and 10 steps left costs about $0.30 on Sonnet. Each run, or each lead turn, may ask at most twice. Questions are counted in `/router`, their cost comes off the savings, and each one shows in `/router moves` with its answer, so `/router-ask` can tell whether the advice helped. `/router advisor off` turns it off: a stuck helper then hands over straight away.
+
+This is model-router's own advisor, not Claude Code's `/advisor`. The built-in one forwards the whole conversation on every call, also runs on an Opus lead when the advisor is Opus, and returns Opus's advice encrypted, so the router could not record or explain it.
+
 ### Seeing what it saved, across sessions
 
 `/router` is a short summary, like `/usage`:
@@ -155,7 +171,7 @@ Each time work moves to a stronger model, the router records the rule that fired
 - which action kept failing, and with what error
 - the last few actions, each with ✓ or ✗
 
-This covers a stuck helper handing over, a helper starting a tier up because of a lesson or a re-sent task, a suggestion to switch models, and an expert the reviewer let run or refused.
+This covers a stuck helper handing over, a helper starting a tier up because of a lesson or a re-sent task, a suggestion to switch models, an expert the reviewer let run or refused, and each question to the advisor with its answer.
 
 `/router-ask <question>` (or `/router ask <question>`) gives Haiku those records, from this session and from other sessions in the last day, and has it answer your question. Haiku names the rule and the facts, then gives a verdict:
 
@@ -174,6 +190,7 @@ That shows whether a move up was needed, or whether the task only took a lot of 
 | `/router moves` | Each move to a stronger model, with the rule and the facts |
 | `/router-ask <question>` | Haiku explains the moves up from those facts (also `/router ask <question>`) |
 | `/router on` / `off` | Turn helpers and delegation on or off |
+| `/router advisor on` / `off` | Let a stuck or unsure model ask a stronger one and keep its task (on by default) |
 | `/router up opus` / `up fable` / `up off` | Allow an expert helper above your session's model, reviewed per request |
 | `/router effort lean` / `balanced` / `thorough` | How hard helpers think on each tier |
 | `/router general on` / `off` | Route general-purpose subagents, or leave them alone |
@@ -200,6 +217,7 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `docs/gemini-models.md`: the Gemini models ranked by price and benchmarks, with sources
 - `hooks/report.ts`: the `/router` summary, the sessions list and the per-session files
 - `hooks/explain.ts`: what `/router-ask` hands Haiku, and the moves it reads
+- `hooks/advise.ts`: the advisor: whom a model asks, the `ask` tool, and what the stronger model reads
 - `tests/router.test.tsx`: run with `claude plugin test .`
 
 ## License

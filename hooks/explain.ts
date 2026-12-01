@@ -27,6 +27,7 @@ const KIND: Record<RouterMove['kind'], string> = {
   suggested: 'a stronger model was suggested',
   expert: 'the reviewer let an expert above the lead run',
   refused: 'the reviewer refused an expert',
+  advised: 'a stronger model was asked for a decision; the work stayed on the cheaper model',
 }
 
 export const EXPLAIN_SYSTEM = `You explain the decisions of model-router, a Claude Code mod that keeps work on cheap models and moves it to a stronger, pricier model only on evidence. The person wants to know whether a move was really needed, or whether the work only took long, for example a lot of testing.
@@ -37,6 +38,7 @@ How the router decides:
 - A helper starts a tier up when a similar task needed that tier before (a lesson), or when the lead sent the same task again or said the earlier work was wrong (raised).
 - A stronger model is suggested only after several signals add up (suggested).
 - An expert above the lead runs only when a reviewer accepts the lead's reason (expert); refused means it did not.
+- Before a stuck helper hands over, the router first asks a stronger model for advice and lets the helper try it (advised); a helper or the lead may also ask on its own. Nothing moves up then: a takeover after an advised move means the advice did not get it unstuck.
 
 Answer the question using only the log you are given. For each move that matters, name the rule that fired and the concrete facts: which action failed, how often, and the error. Then give a verdict:
 - Needed: the same failure repeated with nothing working in between, or most actions failed.

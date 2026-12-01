@@ -95,6 +95,21 @@ import {
   shortPath,
   touchOf,
 } from './reuse'
+import {
+  ADVISOR_SYSTEM,
+  ASK_DESCRIPTION,
+  ASK_NAME,
+  ASK_SCHEMA,
+  ASK_TOOL,
+  MAX_ASKS,
+  adviceText,
+  advisorPrompt,
+  advisorTier,
+  fieldOf,
+  noAdvisorText,
+  stuckQuestion,
+} from './advise'
+import type { Consult } from './advise'
 import { DEFAULT_QUESTION, EXPLAIN_SYSTEM, NOTHING_MOVED, movesText, movesToAsk } from './explain'
 import {
   MAX_MOVES,
@@ -117,6 +132,7 @@ const DEFAULT_SETTINGS: RouterSettings = {
   classifier: 'ai',
   upTo: null,
   effort: 'balanced',
+  advisor: true,
   gemini: true,
 }
 const EMPTY_STATS: RouterStats = {
@@ -125,6 +141,7 @@ const EMPTY_STATS: RouterStats = {
   raised: 0,
   refused: 0,
   reused: 0,
+  advised: 0,
   savedUsd: 0,
   spentUsd: 0,
   savedByTier: emptyTiers(),
@@ -134,11 +151,11 @@ const EMPTY_STATS: RouterStats = {
 // Change a tag when that value's fields change: an earlier version's value
 // outlives a reload, and the tag makes the new code read it as the initial.
 const settingsAtom = atom({ plugin: 'model-router', key: 'settings' } as const, DEFAULT_SETTINGS, {
-  shape: 'settings-4',
+  shape: 'settings-5',
 })
 const lastAtom = atom({ plugin: 'model-router', key: 'last' } as const, null, { shape: 'last-3' })
 const statsAtom = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, {
-  shape: 'stats-5',
+  shape: 'stats-6',
 })
 const suggestionAtom = atom({ plugin: 'model-router', key: 'suggestion' } as const, null, {
   shape: 'suggestion-1',
@@ -159,6 +176,13 @@ const GEMINI_KEY = 'gemini'
 /** Expert runs the lead may start in one turn. */
 const MAX_EXPERTS_PER_TURN = 2
 
+/** The advisor's reply cap, thinking included, and how long it may take. */
+const ADVICE_TOKENS = 3000
+const ADVICE_TIMEOUT_MS = 90_000
+
+/** A question put to a stronger model on a loop's behalf, and what showed it stuck. */
+type Advice = { tier: RouterTier; reason: string }
+
 // Prompts from these are not the person's own, so they never count as a retry.
 const SKIPPED_ORIGINS = new Set([
   'task-notification',
@@ -167,6 +191,7 @@ const SKIPPED_ORIGINS = new Set([
   'peer-send-message',
   'projects-relay',
   'channel',
+  'plugin',
 ])
 
 /** One helper the router is watching, from its spawn to the end of its run. */
@@ -204,6 +229,14 @@ type Dispatch = {
   context: number
   /** How long its prompt cache lasts, from what its steps wrote. */
   cacheMs: number
+  /** Questions put to a stronger model this run, its own and the router's. */
+  asks: number
+  /** The tier the router last asked for advice on, so it asks once per tier before a takeover. */
+  advisedOn: RouterTier | null
+  /** That advice, for explaining a takeover that came anyway. */
+  advice: Advice | null
+  /** A question is in flight. */
+  isAsking: boolean
 }
 
 /** The lead's turn in progress: what the "go stronger?" evidence is read from. */
@@ -214,6 +247,11 @@ type LeadTurn = {
   toolCalls: number
   actions: ActionLog
   experts: number
+  /** Questions put to a stronger model this turn. */
+  asks: number
+  /** The advice the router asked for when the lead got stuck this turn. */
+  advice: Advice | null
+  isAsking: boolean
 }
 
 /** What the module keeps between hooks; it starts over at a reload. */
@@ -241,6 +279,10 @@ type Memory = {
   lastSave: number
   /** Where session files go; undefined until looked up, null when there is no home folder. */
   dir: string | null | undefined
+  /** Questions from subagents the router does not watch, by agent id. */
+  otherAsks: Map<string, number>
+  /** The next lead turn carries advice the person asked for: it goes on with the same task. */
+  isNextTurnAdvice: boolean
   /** Gemini helpers running or run: the Claude tier each stood in for. */
   geminiRuns: Map<string, RouterTier>
   /** A check or install of the Antigravity CLI in progress. */
@@ -263,6 +305,7 @@ function readSettings(value: unknown): RouterSettings | null {
     classifier: v.classifier === 'rules' ? 'rules' : 'ai',
     upTo: v.upTo === 'opus' || v.upTo === 'fable' ? v.upTo : null,
     effort,
+    advisor: typeof v.advisor === 'boolean' ? v.advisor : DEFAULT_SETTINGS.advisor,
     gemini: typeof v.gemini === 'boolean' ? v.gemini : DEFAULT_SETTINGS.gemini,
   }
 }
@@ -440,6 +483,7 @@ function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | nu
   const parts = [`Helpers: ${counts}`]
   if (running > 0) parts.push(`${running} running`)
   if (stats.reused > 0) parts.push(`${stats.reused} reused`)
+  if (stats.advised > 0) parts.push(`${stats.advised} advised`)
   parts.push(`est. saved ${formatUsd(stats.savedUsd)}`)
   if (lessonCount > 0) parts.push(`${lessonCount} learned`)
   if (last && last.outcome !== 'sent') parts.push(`last: ${LABEL[last.tier]} ${last.reason}`)
@@ -451,16 +495,19 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
   return [
     `Helpers: ${settings.enabled ? 'on' : 'off'} · expert above your model: ${
       settings.upTo ? `up to ${LABEL[settings.upTo]} (reviewed)` : 'off'
-    } · helper effort: ${settings.effort} · lessons learned: ${lessonCount}`,
+    } · advisor: ${settings.advisor ? 'on' : 'off'} · helper effort: ${settings.effort} · lessons learned: ${lessonCount}`,
     `General-purpose subagents routed: ${
       settings.routeGeneral ? `on (${settings.classifier === 'ai' ? 'Haiku sorts them' : 'keyword rules'})` : 'off'
     }`,
-    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.reused} follow-up${stats.reused === 1 ? '' : 's'} passed to a helper that had the files loaded, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused · est. saved ${formatUsd(stats.savedUsd)}`,
+    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.reused} follow-up${stats.reused === 1 ? '' : 's'} passed to a helper that had the files loaded, ${stats.advised} question${stats.advised === 1 ? '' : 's'} to a stronger model, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused · est. saved ${formatUsd(stats.savedUsd)}`,
+    settings.advisor
+      ? 'Advisor on: a stuck or unsure model asks a stronger one (up to Opus, or the expert tier) for a decision and keeps the task; a stuck helper hands over only if it is still stuck after the advice.'
+      : 'Advisor off: a stuck helper hands over to the next tier straight away.',
     `The lead (your session's model) hands small work to ${QUICK_FIX_TYPE} (Haiku) and routine work to ${WORKER_TYPE} (Sonnet)${
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
     `Gemini helper (${GEMINI_TYPE}, Antigravity CLI): ${settings.gemini ? 'on' : 'off'} · /router gemini for details`,
-    'Commands: /router (the summary) · status · sessions · moves · on · off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · lessons · forget · reset · /router-ask <question>',
+    'Commands: /router (the summary) · status · sessions · moves · on · off · advisor on · advisor off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · lessons · forget · reset · /router-ask <question>',
   ].join('\n')
 }
 
@@ -676,6 +723,235 @@ async function explainSuggestion($: EngineInterface, memory: Memory): Promise<vo
   await update($, answerAtom, () => ({ question: DEFAULT_QUESTION, text }))
 }
 
+const whoAsks = (c: Consult): string => (c.who === 'lead' ? `The ${LABEL[c.asker]} lead` : `The ${LABEL[c.asker]} helper`)
+
+/**
+ * Puts one question to a stronger model; resolves its answer, or null when it
+ * gave none. What it cost comes off the savings, and the question is recorded
+ * as a move that stayed put.
+ */
+async function consult($: EngineInterface, memory: Memory, c: Consult, description: string): Promise<string | null> {
+  const settings = await read($, settingsAtom)
+  let text = ''
+  try {
+    const reply = await $.model.complete({
+      model: c.advisor,
+      system: ADVISOR_SYSTEM,
+      prompt: advisorPrompt(c),
+      maxTokens: ADVICE_TOKENS,
+      effort: settings.effort === 'thorough' ? 'high' : 'medium',
+      timeoutMs: ADVICE_TIMEOUT_MS,
+    })
+    const spent = costOf(reply.usage, c.advisor)
+    const answered = reply.isAnswered && reply.text.trim() !== ''
+    await update($, statsAtom, s => ({
+      ...s,
+      advised: s.advised + (answered ? 1 : 0),
+      savedUsd: s.savedUsd - spent,
+      spentUsd: s.spentUsd + spent,
+    }))
+    if (!reply.isAnswered) {
+      $.ui.log(`model-router: ${LABEL[c.advisor]} did not answer (${reply.reason})`, { to: 'debug' })
+      return null
+    }
+    text = reply.text.trim()
+  } catch (error) {
+    $.ui.log(`model-router: could not ask ${LABEL[c.advisor]} (${String(error)})`, { to: 'debug' })
+    return null
+  }
+  if (!text) return null
+
+  const reason =
+    c.trigger === 'asked'
+      ? `${whoAsks(c).replace(/^The /, 'the ')} asked: "${clip(c.question.replace(/\s+/g, ' '), 160)}"`
+      : c.trigger === 'stuck'
+        ? `stuck (${c.stuckReason ?? 'its actions kept failing'}), so the router asked ${LABEL[c.advisor]} before moving anything up`
+        : `the person asked ${LABEL[c.advisor]} from the suggestion instead of switching models`
+  await noteMove($, memory, {
+    at: await $.clock.now(),
+    kind: 'advised',
+    task: description,
+    from: c.asker,
+    to: c.advisor,
+    reason,
+    evidence: [...factsOf(c.log), `advice: ${clip(text.replace(/\s+/g, ' '), 300)}`],
+  })
+  $.ui.log(
+    `💬 ${whoAsks(c)} asked ${LABEL[c.advisor]} about "${clip(description.replace(/\s+/g, ' ').trim(), 50)}" and keeps the task · /router moves shows the answer`,
+  )
+  return text
+}
+
+/** The tier a subagent the router does not watch runs on. */
+async function agentTier($: EngineInterface, agentId: string): Promise<RouterTier | null> {
+  try {
+    const agent = (await $.agent.list()).find(a => a.id === agentId)
+    return agent?.model ? tierOf(agent.model) : null
+  } catch {
+    return null
+  }
+}
+
+/** The `ask` tool: a model asks a stronger one for a decision and keeps its task. */
+async function answerAsk($: EngineInterface, memory: Memory, e: { agentId?: string } & Record<string, unknown>): Promise<string> {
+  const settings = await read($, settingsAtom)
+  const question = fieldOf(e, 'question', 1000)
+  if (!question) return 'Put the decision or problem in "question", and the exact error in "tried".'
+
+  const leadTier = tierOf(await $.session.model())
+  const d = e.agentId === undefined ? undefined : memory.dispatches.get(e.agentId)
+  const isLead = e.agentId === undefined
+  const asker = d ? d.tier : isLead ? leadTier : ((await agentTier($, e.agentId ?? '')) ?? leadTier)
+  if (!asker) return 'The router cannot tell which model you run on, so it cannot pick a stronger one. Decide with what you have.'
+  const lead = d ? d.parentTier : leadTier
+  const asks = d ? d.asks : isLead ? (memory.lead?.asks ?? 0) : (memory.otherAsks.get(e.agentId ?? '') ?? 0)
+  const advisor = settings.advisor && asks < MAX_ASKS ? advisorTier(asker, lead, settings.upTo) : null
+  if (!advisor) return noAdvisorText(asker, !settings.advisor, asks)
+
+  if (d) d.asks += 1
+  else if (isLead) {
+    if (memory.lead) memory.lead.asks += 1
+  } else memory.otherAsks.set(e.agentId ?? '', asks + 1)
+
+  const c: Consult = {
+    asker,
+    advisor,
+    who: isLead ? 'lead' : 'helper',
+    task: d?.task ?? (isLead ? memory.lead?.task : undefined) ?? question,
+    trigger: 'asked',
+    question,
+    tried: fieldOf(e, 'tried', 2000),
+    options: fieldOf(e, 'options', 1000),
+    context: fieldOf(e, 'context', 4000),
+    log: d?.actions ?? (isLead ? memory.lead?.actions : undefined) ?? newActionLog(),
+    files: d ? [...d.loaded].map(shortPath) : [],
+  }
+  const text = await consult($, memory, c, d?.description ?? clip(c.task.replace(/\s+/g, ' ').trim(), 80))
+  if (!text) return `${LABEL[advisor]} did not answer. Decide with what you have.`
+  if (d) await noteLast($, d.description, d.tier, 'advised', `asked ${LABEL[advisor]}`)
+  return adviceText(c, text, false)
+}
+
+/**
+ * The first time a loop gets stuck on a tier, the router asks a stronger model
+ * for it and hands it the answer, instead of moving the task up straight away.
+ * The loop then gets a fresh chance on its tier: only stuck again moves it up.
+ * Resolves what the loop reads after its failing result, or null.
+ */
+async function adviseIfStuck($: EngineInterface, memory: Memory, agentId: string | undefined): Promise<string | null> {
+  const settings = await read($, settingsAtom)
+  if (!settings.enabled || !settings.advisor) return null
+
+  if (agentId === undefined) {
+    const lead = memory.lead
+    if (!lead || lead.isAsking || lead.advice || lead.asks >= MAX_ASKS) return null
+    const stuck = struggleOf(lead.actions)
+    if (!stuck) return null
+    const tier = tierOf(await $.session.model())
+    const advisor = tier ? advisorTier(tier, tier, settings.upTo) : null
+    if (!tier || !advisor) return null
+    const c: Consult = {
+      asker: tier,
+      advisor,
+      who: 'lead',
+      task: lead.task,
+      trigger: 'stuck',
+      question: stuckQuestion(stuck.reason),
+      log: lead.actions,
+      files: [],
+      stuckReason: stuck.reason,
+    }
+    lead.isAsking = true
+    lead.asks += 1
+    let text: string | null = null
+    try {
+      text = await consult($, memory, c, clip(lead.task.replace(/\s+/g, ' ').trim(), 80))
+    } finally {
+      lead.isAsking = false
+    }
+    if (!text) return null
+    lead.advice = { tier: advisor, reason: stuck.reason }
+    // A fresh chance: a suggestion now needs it stuck again.
+    lead.actions = newActionLog()
+    return adviceText(c, text, false)
+  }
+
+  const d = memory.dispatches.get(agentId)
+  if (!d || d.endedAt !== null || d.isAsking || d.advisedOn === d.tier || d.asks >= MAX_ASKS) return null
+  const stuck = struggleOf(d.actions)
+  if (!stuck) return null
+  const advisor = advisorTier(d.tier, d.parentTier, settings.upTo)
+  if (!advisor) return null
+  // Whether a stronger model takes over if this does not help: stuck again after advice is plainly stuck.
+  const canMoveUp = rank(d.tier) < rank(d.ceiling)
+  const c: Consult = {
+    asker: d.tier,
+    advisor,
+    who: 'helper',
+    task: d.task,
+    trigger: 'stuck',
+    question: stuckQuestion(stuck.reason),
+    log: d.actions,
+    files: [...d.loaded].map(shortPath),
+    stuckReason: stuck.reason,
+  }
+  d.isAsking = true
+  d.asks += 1
+  let text: string | null = null
+  try {
+    text = await consult($, memory, c, d.description)
+  } finally {
+    d.isAsking = false
+  }
+  if (!text) return null
+  d.advisedOn = d.tier
+  d.advice = { tier: advisor, reason: stuck.reason }
+  // A fresh chance on this tier: only stuck again moves it up.
+  d.actions = newActionLog()
+  await noteLast($, d.description, d.tier, 'advised', `was stuck, asked ${LABEL[advisor]}`)
+  return adviceText(c, text, canMoveUp)
+}
+
+/** The suggestion's "Ask … first" button: one question to a stronger model, its answer sent to the lead. */
+async function askFromSuggestion($: EngineInterface, memory: Memory): Promise<void> {
+  const shown = await read($, suggestionAtom)
+  const settings = await read($, settingsAtom)
+  const advisor = shown ? advisorTier(shown.from, shown.from, settings.upTo) : null
+  if (!shown || shown.kind !== 'lead' || !advisor) return
+  await update($, answerAtom, () => ({ question: 'advisor', text: `Asking ${LABEL[advisor]}…` }))
+  const before = memory.previousLead
+  const c: Consult = {
+    asker: shown.from,
+    advisor,
+    who: 'lead',
+    task: shown.task,
+    trigger: 'button',
+    question: `The lead looks stuck on this (${shown.evidence.join('; ')}). What is most likely going wrong, and what should it do next?`,
+    log: before?.actions ?? newActionLog(),
+    files: [],
+    stuckReason: shown.evidence.join('; '),
+  }
+  const text = await consult($, memory, c, clip(shown.task.replace(/\s+/g, ' ').trim(), 80))
+  if (!text) {
+    await update($, answerAtom, () => ({ question: 'advisor', text: `${LABEL[advisor]} did not answer. Switch models, or dismiss.` }))
+    return
+  }
+  // The person chose advice over a switch: a later suggestion for this task may come again.
+  memory.suggested.delete(keyOf(shown.task))
+  await clearSuggestion($)
+  memory.isNextTurnAdvice = true
+  try {
+    await $.prompt.submit({
+      text: `${LABEL[advisor]}'s advice on "${clip(shown.task.replace(/\s+/g, ' ').trim(), 120)}", asked from the model-router suggestion (it saw the task and your recent actions, not the files):\n\n${text}\n\nTry this before moving to a stronger model.`,
+    })
+    $.ui.toast(`${LABEL[advisor]}'s advice was sent to Claude.`)
+  } catch (error) {
+    memory.isNextTurnAdvice = false
+    $.ui.log(`model-router: could not send the advice (${String(error)})`, { to: 'debug' })
+    $.ui.toast(`${LABEL[advisor]} answered, but the advice could not be sent. /router moves shows it.`)
+  }
+}
+
 export const register: Register = on => {
   const memory: Memory = {
     dispatches: new Map(),
@@ -693,6 +969,8 @@ export const register: Register = on => {
     record: null,
     lastSave: 0,
     dir: undefined,
+    otherAsks: new Map(),
+    isNextTurnAdvice: false,
     geminiRuns: new Map(),
     geminiBusy: null,
   }
@@ -712,6 +990,11 @@ export const register: Register = on => {
       description: 'Ask Haiku why the router moved work to a stronger model, from what it recorded',
       argumentHint: '<question>',
     })
+    try {
+      await $.tool.register({ name: ASK_NAME, description: ASK_DESCRIPTION, inputSchema: ASK_SCHEMA, isDeferred: false })
+    } catch (error) {
+      $.ui.log(`model-router: the ask tool is not registered (${String(error)})`, { to: 'debug' })
+    }
     memory.startedAt ??= await $.clock.now()
     // A reload starts the module's own record of helpers over, so none counts as running.
     await update($, runningAtom, () => 0)
@@ -745,14 +1028,20 @@ export const register: Register = on => {
     if (e.agentId !== undefined || e.text.trim() === '') return next(e)
     memory.firstPrompt ??= e.text
     const before = memory.isNextTurnRetry ? memory.previousLead : null
+    // Advice the person asked for carries on with the same task, and is no retry.
+    const advised = memory.isNextTurnAdvice ? memory.previousLead : null
     memory.isNextTurnRetry = false
+    memory.isNextTurnAdvice = false
     memory.lead = {
       turnId: e.turnId,
-      task: before ? before.task : e.text,
-      retries: before ? before.retries + 1 : 0,
+      task: before?.task ?? advised?.task ?? e.text,
+      retries: before ? before.retries + 1 : (advised?.retries ?? 0),
       toolCalls: 0,
       actions: newActionLog(),
       experts: 0,
+      asks: 0,
+      advice: null,
+      isAsking: false,
     }
 
     // A suggestion the person already followed by switching models goes away.
@@ -771,8 +1060,9 @@ export const register: Register = on => {
     if (!settings.enabled || !lead || e.traits.includes('teammate')) return composed
 
     const canDelegate = e.tools.some(t => t === 'Agent' || t === 'Task')
+    const advisor = settings.advisor ? advisorTier(lead, lead, settings.upTo) : null
     const gemini = settings.gemini ? geminiLine(await read($, geminiAtom)) : null
-    const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate, gemini)
+    const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate, advisor, gemini)
     if (!text) return composed
     return { sections: [...composed.sections, { id: 'model-router:delegation', text, scope: 'session' }] }
   })
@@ -993,6 +1283,10 @@ export const register: Register = on => {
       changed: new Set(),
       context: 0,
       cacheMs: DEFAULT_CACHE_MS,
+      asks: 0,
+      advisedOn: null,
+      advice: null,
+      isAsking: false,
     })
     await update($, statsAtom, s => ({
       ...s,
@@ -1019,12 +1313,14 @@ export const register: Register = on => {
     d.steps += 1
     const stuck = d.struggled === null ? struggleOf(d.actions) : null
     if (stuck) {
-      // Stuck earns the lead's tier; above it, only plainly stuck does.
-      const limit = stuck.isStark ? d.ceiling : d.parentTier
+      // Stuck earns the lead's tier; above it, only plainly stuck does, and stuck again after a stronger model's advice is.
+      const advised = d.advice && d.advisedOn === d.tier ? d.advice : null
+      const limit = stuck.isStark || advised ? d.ceiling : d.parentTier
       if (rank(d.tier) < rank(limit)) {
         const up = lower(nextTier(d.tier), limit)
+        const still = advised ? `, still after ${LABEL[advised.tier]}'s advice` : ''
         $.ui.log(
-          `↗ ${LABEL[d.tier]} helper is stuck on "${clip(d.description, 50)}" (${stuck.reason}), so ${LABEL[up]} takes over · /router-ask explains`,
+          `↗ ${LABEL[d.tier]} helper is stuck on "${clip(d.description, 50)}" (${stuck.reason}${still}), so ${LABEL[up]} takes over · /router-ask explains`,
         )
         await noteMove($, memory, {
           at: await $.clock.now(),
@@ -1032,8 +1328,12 @@ export const register: Register = on => {
           task: d.description,
           from: d.tier,
           to: up,
-          reason: `stuck: ${stuck.reason}`,
-          evidence: [`${d.steps - 1} step${d.steps === 2 ? '' : 's'} on ${LABEL[d.tier]} before it handed over`, ...factsOf(d.actions)],
+          reason: `stuck: ${stuck.reason}${still}`,
+          evidence: [
+            `${d.steps - 1} step${d.steps === 2 ? '' : 's'} on ${LABEL[d.tier]} before it handed over`,
+            ...(advised ? [`the router asked ${LABEL[advised.tier]} first, when ${advised.reason}; the counts below are since that advice`] : []),
+            ...factsOf(d.actions),
+          ],
         })
         d.struggled = d.tier
         d.struggledWhy = stuck.reason
@@ -1071,6 +1371,11 @@ export const register: Register = on => {
     return result
   })
 
+  // The ask tool: a cheaper model asks a stronger one and keeps its task. Answered here, so no permission prompt.
+  on('tool.call', { tool: ASK_TOOL }, async ($, e) => ({
+    result: await answerAsk($, memory, e as { agentId?: string } & Record<string, unknown>),
+  })).catch(() => ({ result: 'The advisor could not be asked. Decide with what you have.' }))
+
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     // A brief the router passed on to a helper answers as an error, but nothing failed.
@@ -1089,7 +1394,16 @@ export const register: Register = on => {
       const stoodFor = memory.geminiRuns.get(e.agentId)
       if (stoodFor && e.tool === 'Bash' && ran.deny === undefined) await noteGeminiRun($, stoodFor, ran.result)
     }
-    return ran
+    if (!action?.isFailure || ran.deny !== undefined) return ran
+
+    // Stuck for the first time on this tier: ask a stronger model before anything moves up.
+    let advice: string | null = null
+    try {
+      advice = await adviseIfStuck($, memory, e.agentId)
+    } catch (error) {
+      $.ui.log(`model-router: could not ask for advice (${String(error)})`, { to: 'debug' })
+    }
+    return advice ? ({ ...ran, context: [...(ran.context ?? []), advice] } as typeof ran) : ran
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
@@ -1169,6 +1483,16 @@ export const register: Register = on => {
         await changeSettings($, s => ({ ...s, upTo: null }))
         note = 'Expert off: no helper goes above your session model.'
         break
+      case 'advisor':
+      case 'advisor on':
+      case 'advisor off': {
+        const isOn = arg === 'advisor' ? (await read($, settingsAtom)).advisor : arg === 'advisor on'
+        if (arg !== 'advisor') await changeSettings($, s => ({ ...s, advisor: isOn }))
+        note = isOn
+          ? `Advisor on: a helper (or a lead below Opus) that is stuck or unsure asks a stronger model for a decision and keeps its task, at most ${MAX_ASKS} questions per task. A stuck helper hands over only if it is still stuck after the advice. Questions go to your session's model, or the next tier up, never above Opus unless /router up fable.`
+          : 'Advisor off: a stuck helper hands over to the next tier straight away, and the ask tool answers that the advisor is off.'
+        break
+      }
       case 'effort lean':
       case 'effort balanced':
       case 'effort thorough': {
@@ -1274,6 +1598,7 @@ export const register: Register = on => {
       const answer = await read($, answerAtom)
       const who = shown.kind === 'lead' ? LABEL[shown.from] : `The ${LABEL[shown.from]} helper`
       const to = shown.to
+      const advisor = shown.kind === 'lead' && settings.advisor ? advisorTier(shown.from, shown.from, settings.upTo) : null
       return (
         <Box flexDirection="column">
           <Text>
@@ -1286,6 +1611,9 @@ export const register: Register = on => {
             )}
             {(to === 'opus' || to === 'fable') && (
               <Button key="router-expert" label={`Use ${LABEL[to]} expert`} onPress={() => allowExpert($, to)} />
+            )}
+            {advisor && !answer && (
+              <Button key="router-ask-first" label={`Ask ${LABEL[advisor]} first`} onPress={() => askFromSuggestion($, memory)} />
             )}
             {!answer && <Button key="router-why" label="Why?" onPress={() => explainSuggestion($, memory)} />}
             <Button key="router-dismiss" label="Dismiss" onPress={() => clearSuggestion($)} />
@@ -1322,7 +1650,9 @@ async function afterLeadTurn($: EngineInterface, memory: Memory, turnId: string,
   const tier = tierOf(await $.session.model())
   if (!settings.enabled || !tier || tier === 'fable' || memory.suggested.has(keyOf(lead.task))) return
 
-  const stuck = struggleOf(lead.actions)
+  // Stuck again after a stronger model's advice is plainly stuck.
+  const found = struggleOf(lead.actions)
+  const stuck = found && lead.advice ? { ...found, reason: `${found.reason}, even after ${LABEL[lead.advice.tier]}'s advice`, isStark: true } : found
   const { score, evidence } = leadEvidence({ ...lead, stuck, answer })
   if (score < SUGGEST_SCORE) {
     if (evidence.length > 0) $.ui.log(`model-router: not enough to suggest a stronger model (${evidence.join('; ')})`, { to: 'debug' })
@@ -1330,6 +1660,7 @@ async function afterLeadTurn($: EngineInterface, memory: Memory, turnId: string,
   }
   const facts = [
     `${lead.toolCalls} tool call${lead.toolCalls === 1 ? '' : 's'} this turn${lead.retries > 0 ? `; the person said it was still not right ${lead.retries}×` : ''}`,
+    ...(lead.advice ? [`the router asked ${LABEL[lead.advice.tier]} first, when ${lead.advice.reason}; the counts below are since that advice`] : []),
     ...(stuck ? [`stuck: ${stuck.reason}`] : []),
     ...factsOf(lead.actions),
   ]
@@ -1395,6 +1726,9 @@ function startRun(d: Dispatch, brief: string, now: number): void {
   d.steps = 0
   d.startedAt = now
   d.actions = newActionLog()
+  d.asks = 0
+  d.advisedOn = null
+  d.advice = null
   d.isLearned = false
   d.isClean = false
   d.endedAt = null
