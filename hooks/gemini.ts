@@ -109,10 +109,36 @@ export const NO_GEMINI: GeminiState = {
 
 const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
 
-/** The one command the Gemini helper runs: the brief is read from a file, so it is never retyped. */
-export function agyCommand(agyPath: string, model: string, briefPath: string): string {
-  return `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model} --output-format json --print-timeout 9m`
+/**
+ * Live activity for the claude-overlay: agy streams its events through a small
+ * local filter (scripts/agy_stream.py) that keeps the overlay's agents file up
+ * to date and still prints the one result line `--output-format json` would.
+ */
+export type AgyStream = { python: string; script: string; agentsFile: string }
+
+/**
+ * The one command the Gemini helper runs: the brief is read from a file, so it is never retyped.
+ * With `stream`, agy streams its events through the filter; the output is the same result JSON.
+ */
+export function agyCommand(agyPath: string, model: string, briefPath: string, stream: AgyStream | null = null): string {
+  const run = `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model}`
+  if (!stream) return `${run} --output-format json --print-timeout 9m`
+  return `${run} --output-format stream-json --print-timeout 9m | ${shellQuote(stream.python)} ${shellQuote(stream.script)} ${shellQuote(stream.agentsFile)}`
 }
+
+/**
+ * A python3 that can run the stream filter, without ever starting Apple's
+ * "install the command line tools" dialog: /usr/bin/python3 on a Mac counts
+ * only when the tools are installed. Prints the interpreter's path.
+ */
+export const FIND_PYTHON = [
+  '/bin/sh',
+  '-c',
+  'p=$(command -v python3) || exit 1; if [ "$p" = /usr/bin/python3 ] && [ "$(uname)" = Darwin ]; then xcode-select -p >/dev/null 2>&1 || exit 1; fi; "$p" -c "import json, sys; print(sys.executable)"',
+]
+
+/** Windows has no POSIX shell for the pipe: it runs agy without the live filter. */
+export const canStream = (system: string): boolean => !/windows|win32|mingw|cygwin|msys/i.test(system)
 
 /** What the helper's brief turns into: the command to run, then the task for its check. */
 export function wrapBrief(command: string, model: string, brief: string): string {
@@ -131,7 +157,7 @@ export const GEMINI_PROMPT = `You hand one task to Gemini through Google's Antig
 
 How to work:
 1. Run the command your brief gives, exactly as written, once, with the Bash tool and timeout 600000. Do not change it or retype the task into it.
-2. It prints JSON: "status" (SUCCESS when Gemini finished) and "response" (what Gemini says it did).
+2. It prints one line of JSON: "status" (SUCCESS when Gemini finished; INCOMPLETE when it stopped without finishing) and "response" (what Gemini says it did).
 3. Check the work: run \`git status --short\` and \`git diff --stat\` when this is a git repository, and run the check the task names (a test, a build) once. Do not fix anything yourself.
 
 Reply briefly: what Gemini changed (files), the result of your check, and anything the lead should know. Quote Gemini's response only as far as it helps.

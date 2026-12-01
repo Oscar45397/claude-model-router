@@ -5,7 +5,8 @@ import type { On } from 'claude-code'
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
-import { installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { agyCommand, canStream, installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { addRun, buildUsageCard, dayOf, finalActivity, finalStatus, readUsage } from '../hooks/gemini-overlay'
 import {
   addLesson,
   isSameTask,
@@ -70,6 +71,8 @@ type Seen = {
   agyStdout: string
   /** Commands the mod ran on the host. */
   ran: string[][]
+  /** Whether a python3 is found for agy's live filter. */
+  python: boolean
 }
 
 const BY_HAND = {
@@ -110,6 +113,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     agy: 'ready',
     agyStdout: '',
     ran: [],
+    python: false,
   }
   let agents = 0
   mock.store(on, { settings: SETTINGS, ...stored })
@@ -236,6 +240,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
       value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
     })
     const script = e.argv.join(' ')
+    if (script.includes('command -v python3')) return seen.python ? done(0, '/usr/bin/python3\n') : done(1)
     if (script.includes('command -v agy')) return seen.agy === 'missing' ? done(1) : done(0, '/home/test/.local/bin/agy\n')
     if (script.includes('install.sh')) {
       seen.agy = 'ready'
@@ -250,6 +255,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
   })
   on('session.machine', () => ({ value: { sysname: 'Darwin', release: '25.0.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('agent.report', (_, e) => ({ text: e.text }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
 
   return seen
@@ -1540,6 +1546,199 @@ describe('Gemini helper (Antigravity CLI)', () => {
     await start($)
     const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
     expect(sections.find(s => s.id === 'model-router:delegation')?.text).toContain('Gemini 4 Hydrogen (high)')
+  })
+})
+
+describe('Gemini runs in the claude-overlay', () => {
+  const checked = ($: Engine) => $.command.run({ command: 'router', args: 'gemini check', ...BY_HAND })
+  const OVERLAY = '/home/test/.claude/overlay'
+  const AGENTS = `${OVERLAY}/agents/`
+  const SUCCESS = '{"conversation_id":"c","status":"SUCCESS","response":"ok","usage":{"input_tokens":100000,"output_tokens":10000,"thinking_tokens":0,"cache_read_tokens":5000}}'
+  /** The overlay is installed: its folder is there. */
+  const withOverlay = (seen: Seen) => {
+    seen.files[`${OVERLAY}/state.json`] = '{}'
+  }
+  const agentFiles = (seen: Seen) => Object.entries(seen.files).filter(([path]) => path.startsWith(AGENTS))
+  const agentRecord = (seen: Seen) => JSON.parse(agentFiles(seen)[0]?.[1] ?? 'null') as Record<string, unknown> | null
+  /** The brief file of the task, as the command the helper runs names it. */
+  const briefOf = (seen: Seen, task: string) =>
+    Object.entries(seen.files).find(([path, text]) => path.includes('/model-router/gemini/brief-') && text === task)?.[0] ?? ''
+  const agyCall = ($: Engine, seen: Seen, agentId: string, task: string) =>
+    $.tool.call({ tool: 'Bash', command: `agy -p "$(cat '${briefOf(seen, task)}')" --model x`, agentId } as Parameters<Engine['tool']['call']>[0])
+  const endTurn = ($: Engine, agentId: string, answer: string, reason: 'answer' | 'aborted' | 'error' = 'answer') =>
+    $.turn.complete({ turnId: `g-${agentId}`, agentId, answer, durationMs: 500, isAborted: reason === 'aborted', reason })
+
+  test('the agy command streams through the filter only with a python3 and not on Windows', () => {
+    expect(agyCommand('/a/agy', 'gemini-4-neon-high', '/b/brief.md')).toBe(`'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format json --print-timeout 9m`)
+    const live = agyCommand('/a/agy', 'gemini-4-neon-high', '/b/brief.md', { python: '/usr/bin/python3', script: "/p/it's/agy_stream.py", agentsFile: '/h/.claude/overlay/agents/gemini-x.json' })
+    expect(live).toBe(
+      `'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format stream-json --print-timeout 9m | '/usr/bin/python3' '/p/it'\\''s/agy_stream.py' '/h/.claude/overlay/agents/gemini-x.json'`,
+    )
+    expect(canStream('Darwin')).toBe(true)
+    expect(canStream('Linux')).toBe(true)
+    expect(canStream('Windows_NT')).toBe(false)
+    // What the filter prints when agy stops without a result still reads as a run.
+    expect(parseAgyRun('{"conversation_id": "", "status": "INCOMPLETE", "response": "half", "usage": {"input_tokens": 5, "output_tokens": 2, "thinking_tokens": 0, "cache_read_tokens": 1}}')).toEqual({
+      status: 'INCOMPLETE',
+      tokensIn: 5,
+      tokensOut: 2,
+      cached: 1,
+    })
+  })
+
+  test('a spawn writes a working run file for its session, named after the helper, and the command keeps it live', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | hard bug')
+    seen.python = true
+    withOverlay(seen)
+    await start($)
+    await checked($)
+    const agentId = await spawnAs($, OPUS, GEMINI, 'Find and fix the race condition in queue.ts')
+    const files = agentFiles(seen)
+    expect(files.length).toBe(1)
+    const [path] = files[0] ?? ['']
+    const rec = agentRecord(seen)
+    expect(rec).toMatchObject({
+      api: 1,
+      session_id: 'session-1',
+      agent_id: agentId,
+      name: 'Find and fix the race conditio',
+      model: 'gemini-4-neon-high',
+      model_label: 'Gemini 4 Neon (high)',
+      provider: 'gemini',
+      status: 'working',
+      tokens: { input: 0, cache_read: 0, output: 0 },
+    })
+    expect(String(rec?.activity)).toContain('Starting Gemini 4 Neon')
+    const prompt = lastSpawn(seen)?.prompt ?? ''
+    expect(prompt).toContain('--output-format stream-json')
+    expect(prompt).toContain("| '/usr/bin/python3' ")
+    expect(prompt).toContain('/scripts/agy_stream.py')
+    expect(prompt).toContain(`'${path}'`)
+  })
+
+  test('without a python3 the run still shows, without live steps; without the overlay nothing is written', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | small feature')
+    withOverlay(seen)
+    await start($)
+    await checked($)
+    await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    expect(lastSpawn(seen)?.prompt).toContain('--output-format json --print-timeout 9m')
+    expect(lastSpawn(seen)?.prompt).not.toContain('agy_stream.py')
+    expect(agentRecord(seen)?.status).toBe('working')
+
+    delete seen.files[`${OVERLAY}/state.json`]
+    for (const [path] of agentFiles(seen)) delete seen.files[path]
+    seen.python = true
+    const ranBefore = seen.ran.length
+    await spawnAs($, OPUS, GEMINI, 'Add a --quiet flag to cli.ts')
+    expect(lastSpawn(seen)?.prompt).toContain('--output-format json --print-timeout 9m')
+    expect(Object.keys(seen.files).some(path => path.startsWith(OVERLAY))).toBe(false)
+    expect(seen.ran.slice(ranBefore).some(argv => argv.join(' ').includes('python3'))).toBe(false)
+  })
+
+  test('the run follows the helper: working while agy runs, its tokens after, done when the helper reports; totals and card', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | small feature')
+    withOverlay(seen)
+    await start($)
+    await checked($)
+    const agentId = await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    seen.agyStdout = SUCCESS
+    await agyCall($, seen, agentId, 'Add a --verbose flag to cli.ts')
+    let rec = agentRecord(seen)
+    expect(rec?.status).toBe('working')
+    expect(rec?.tokens).toEqual({ input: 100000, cache_read: 5000, output: 10000 })
+    expect(rec?.activity).toBe('Gemini finished: checking its work')
+    // The helper's own checks are not agy runs.
+    seen.agyStdout = ''
+    await $.tool.call({ tool: 'Bash', command: 'git status --short', agentId } as Parameters<Engine['tool']['call']>[0])
+    expect(agentRecord(seen)?.activity).toBe('Gemini finished: checking its work')
+
+    await endTurn($, agentId, 'Gemini added the flag in cli.ts; npm test passes.')
+    rec = agentRecord(seen)
+    expect(rec?.status).toBe('done')
+    expect(rec?.activity).toBe('Done: Gemini finished and the work was checked')
+
+    const usage = readUsage(seen.files['/home/test/.claude/model-router/gemini/usage/session-1.json'] ?? '')
+    const today = dayOf(clock.now())
+    expect(usage?.days[today]).toMatchObject({ runs: 1, failed: 0, input: 100000, cache_read: 5000, output: 10000 })
+    // 100K in, 5K cached and 10K out at Sonnet's $2/$0.1/$10: $0.3005.
+    expect(Math.abs((usage?.days[today]?.saved_usd ?? 0) - 0.3005)).toBeLessThan(0.0001)
+    const card = JSON.parse(seen.files[`${OVERLAY}/addons/gemini.json`] ?? 'null') as { title: string; lines: (string | { text: string })[]; description: string }
+    expect(card.title).toBe('Gemini')
+    const text = card.lines.map(l => (typeof l === 'string' ? l : l.text)).join('\n')
+    expect(text).toContain('Today: 1 run · 115K tokens')
+    expect(text).toContain('≈ $0.30 of Claude usage not spent today')
+    expect(text).toContain('This session: 1 run')
+    expect(text).toContain('not your Google plan quota %')
+    expect(card.description).toContain('not a quota percentage')
+
+    // Counted once: a report after the turn changes nothing.
+    await $.agent.report({ agentId, subagentType: GEMINI, provider: { plugin: 'model-router', tier: 'user' }, status: 'completed', text: 'x' } as never)
+    expect(readUsage(seen.files['/home/test/.claude/model-router/gemini/usage/session-1.json'] ?? '')?.days[today]?.runs).toBe(1)
+  })
+
+  test('a hand-back or a run without a result is failed; a stopped helper is stopped', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | small feature')
+    withOverlay(seen)
+    await start($)
+    await checked($)
+    const first = await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    seen.agyStdout = SUCCESS
+    await agyCall($, seen, first, 'Add a --verbose flag to cli.ts')
+    await endTurn($, first, 'Tests fail after the change.\nHANDOFF: npm test fails in cli.test.ts')
+    const recOf = (agentId: string) =>
+      agentFiles(seen)
+        .map(([, text]) => JSON.parse(text) as Record<string, unknown>)
+        .find(r => r.agent_id === agentId)
+    expect(recOf(first)).toMatchObject({ status: 'failed', activity: 'Handed back: npm test fails in cli.test.ts' })
+
+    const second = await spawnAs($, OPUS, GEMINI, 'Add a --quiet flag to cli.ts')
+    seen.agyStdout = 'error: not signed in'
+    await agyCall($, seen, second, 'Add a --quiet flag to cli.ts')
+    expect(recOf(second)?.activity).toBe('Gemini gave no result')
+    await endTurn($, second, 'The command failed.')
+    expect(recOf(second)?.status).toBe('failed')
+
+    const third = await spawnAs($, OPUS, GEMINI, 'Add a --debug flag to cli.ts')
+    await $.agent.report({ agentId: third, subagentType: GEMINI, provider: { plugin: 'model-router', tier: 'user' }, status: 'stopped', text: '' } as never)
+    expect(recOf(third)?.status).toBe('stopped')
+
+    const usage = readUsage(seen.files['/home/test/.claude/model-router/gemini/usage/session-1.json'] ?? '')
+    expect(usage?.days[dayOf(clock.now())]).toMatchObject({ runs: 3, failed: 2 })
+  })
+
+  test('the card adds up every session, today and the last 30 days, and says nothing with no runs', () => {
+    const now = new Date(2026, 11, 1, 15, 0).getTime()
+    const run = { status: 'SUCCESS', tokensIn: 1000, tokensOut: 100, cached: 0 }
+    let mine = addRun(null, 's1', dayOf(now), now, run, 0.5, false)
+    mine = addRun(mine, 's1', dayOf(now), now, null, 0, true)
+    const other = addRun(null, 's2', dayOf(now - 3 * 86_400_000), now, run, 1.25, false)
+    const ancient = addRun(null, 's3', dayOf(now - 60 * 86_400_000), now, run, 9, false)
+    expect(mine.days['2026-12-01']).toMatchObject({ runs: 2, failed: 1, input: 1000, output: 100 })
+    expect(readUsage(JSON.stringify(mine))).toEqual(mine)
+    expect(readUsage('{"half":')).toBeNull()
+    const card = buildUsageCard([mine, other, ancient], 's1', now) as { lines: (string | { text: string })[] }
+    const text = card.lines.map(l => (typeof l === 'string' ? l : l.text))
+    expect(text[0]).toBe('Today: 2 runs (1 failed) · 1K tokens')
+    expect(text[1]).toBe('≈ $0.50 of Claude usage not spent today')
+    expect(text[2]).toBe('This session: 2 runs · 1K tokens · ≈ $0.50')
+    expect(text[3]).toBe('Last 30 days: 3 runs · 2K tokens · ≈ $1.75')
+    expect(text.every(t => t.length <= 80)).toBe(true)
+    expect(buildUsageCard([], 's1', now)).toBeNull()
+    expect(buildUsageCard([ancient], 's9', now)).toBeNull()
+  })
+
+  test('final status and line, from the run and how the helper ended', () => {
+    const ok = { status: 'SUCCESS', tokensIn: 1, tokensOut: 1, cached: 0 }
+    expect(finalStatus(ok, 'answer', 'All good.')).toBe('done')
+    expect(finalStatus(ok, 'completed', 'All good.')).toBe('done')
+    expect(finalStatus(ok, 'answer', 'Broke.\nHANDOFF: tests fail')).toBe('failed')
+    expect(finalStatus({ ...ok, status: 'INCOMPLETE' }, 'answer', '')).toBe('failed')
+    expect(finalStatus(null, 'answer', '')).toBe('failed')
+    expect(finalStatus(ok, 'aborted', '')).toBe('stopped')
+    expect(finalStatus(ok, 'error', '')).toBe('failed')
+    expect(finalActivity('failed', { ...ok, status: 'INCOMPLETE' }, '')).toBe('Gemini ended: INCOMPLETE')
+    expect(finalActivity('failed', ok, 'x')).toBe('The check after Gemini failed')
   })
 })
 
