@@ -36,6 +36,8 @@ Dominated:
 
 ## What the router does with it
 
+This table is the difficulty-only ranking. Since 0.10.0 the router first looks at the kind of task: see [strengths.md](strengths.md) and *Routing by strength* in the README. For kinds without a row of their own, the table below still applies.
+
 The Gemini helper (`model-router:gemini`) runs `agy -p` on the model below. Which model depends on how hard Haiku judges the task, using the same sorting as general-purpose subagents.
 
 | Task judged as | Gemini model | Why |

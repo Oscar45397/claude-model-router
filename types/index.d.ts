@@ -38,6 +38,10 @@ export type GeminiState = {
   runs: number
   /** What those runs' tokens would have cost on the Claude tier they stood in for. */
   savedUsd: number
+  /** Claude models Antigravity serves on the Google plan (`claude-opus-5-5-high` …), from `agy models`. */
+  claudeModels?: string[]
+  /** MCP servers configured in agy (`agy mcp list`). */
+  mcp?: string[]
 }
 
 export type HelperOutcome =

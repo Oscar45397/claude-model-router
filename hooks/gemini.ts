@@ -1,5 +1,6 @@
 import type { GeminiState, RouterTier } from '../types'
 import { clip } from './classify'
+import { familyLabel } from './routes'
 
 /**
  * Gemini helpers through Google's Antigravity CLI (`agy -p`). They run on the
@@ -58,7 +59,10 @@ export function pickGeminiModel(tier: RouterTier, available: readonly string[]):
 export function labelOf(id: string): string {
   const model = GEMINI_MODELS.find(m => id.startsWith(`${m.base}-`) || id === m.base)
   const level = model ? id.slice(model.base.length + 1) : ''
-  return model ? `${model.label}${level ? ` (${level})` : ''}` : id
+  if (model) return `${model.label}${level ? ` (${level})` : ''}`
+  const claude = /^(claude-[a-z]+-\d+-\d+)-([a-z]+)$/.exec(id)
+  if (claude) return `${familyLabel(claude[1] ?? id)} (${claude[2]}, Google plan)`
+  return id
 }
 
 /** The best model the account has: what "up to" reads in the delegation text. */
@@ -72,6 +76,26 @@ export function parseModels(stdout: string): string[] {
     .split('\n')
     .map(line => line.trim().split(/\s+/)[0] ?? '')
     .filter(id => /^gemini-4-[a-z]+-[a-z]+$/.test(id))
+}
+
+/** Claude models Antigravity serves on the Google AI plan: `claude-opus-5-5-high` and the like. */
+export function parseAgyClaude(stdout: string): string[] {
+  return stdout
+    .split('\n')
+    .map(line => line.trim().split(/\s+/)[0] ?? '')
+    .filter(id => /^claude-(opus|sonnet)-\d+-\d+-(low|medium|high|xhigh|max)$/.test(id))
+}
+
+/** Names of the MCP servers `agy mcp list` shows; none for "No MCP servers configured." */
+export function parseMcpList(stdout: string): string[] {
+  const names: string[] = []
+  for (const raw of stdout.split('\n')) {
+    const line = raw.trim()
+    if (line === '' || /^no mcp servers/i.test(line) || /^(name|server|mcp servers?)\b/i.test(line) || /^[-=─]+$/.test(line)) continue
+    const name = /^[•*\-\s]*([A-Za-z0-9_.-]+)/.exec(line)?.[1]
+    if (name && !names.includes(name)) names.push(name)
+  }
+  return names
 }
 
 /** Finds `agy` on the PATH, or where its installer puts it. */
@@ -123,6 +147,8 @@ export const NO_GEMINI: GeminiState = {
   isDismissed: false,
   runs: 0,
   savedUsd: 0,
+  claudeModels: [],
+  mcp: [],
 }
 
 const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
@@ -179,7 +205,8 @@ How to work:
 3. Check the work: run \`git status --short\` and \`git diff --stat\` when this is a git repository, and run the check the task names (a test, a build) once. Do not fix anything yourself.
 
 Reply briefly: what Gemini changed (files), the result of your check, and anything the lead should know. Quote Gemini's response only as far as it helps.
-If the status is not SUCCESS, the command failed, or the check fails, make your last line: HANDOFF: <one-line reason>`
+If the output says a quota or usage limit ran out, make your last line: HANDOFF: the Google plan's quota ran out mid-run; Gemini's partial changes are kept in the working tree. Send the same task again and the router continues it on another model.
+Otherwise, if the status is not SUCCESS, the command failed, or the check fails, make your last line: HANDOFF: <one-line reason>`
 
 /** What a finished `agy -p --output-format json` run printed: its status and tokens. */
 export type AgyRun = { status: string; tokensIn: number; tokensOut: number; cached: number }
@@ -205,12 +232,84 @@ export function parseAgyRun(stdout: string): AgyRun | null {
   }
 }
 
+/** What the lead hears about the Antigravity helper beyond the one line: strengths, the nudge. */
+export type GeminiExtras = { strengths?: string | null; nudge?: string | null }
+
 /** The delegation line for the Gemini helper, or null when it is not offered. */
-export function geminiLine(state: GeminiState): string | null {
+export function geminiLine(state: GeminiState, extras: GeminiExtras = {}): string | null {
   if (state.status !== 'ready' || state.models.length === 0) return null
   const best = bestGemini(state.models)
   const hasStrong = best !== null && /neon|carbon/.test(best)
-  return `- ${GEMINI_TYPE} (Gemini through the Antigravity CLI, up to ${labelOf(best ?? state.models[0] ?? 'gemini')}): runs on the user's Google AI plan, so it spends none of their Claude usage. Give it a self-contained task with everything it needs in the brief: a feature, a bug with a known cause, tests, a script, edits across a few files${hasStrong ? ', or a hard but self-contained part' : ''}. The router picks the Gemini model by how hard the task is. Prefer it over the Claude helpers for such tasks; keep a Claude helper for a tiny edit, or for work that needs this session's connectors, browser or conversation.`
+  const claude = state.claudeModels ?? []
+  const claudeNote =
+    claude.length > 0
+      ? ` It can also run ${[...new Set(claude.map(id => familyLabel(id.replace(/-[a-z]+$/, ''))))].join(' and ')} on the same Google plan when those are the stronger fit.`
+      : ''
+  const mcp = state.mcp ?? []
+  const tools = `Through agy it has its own web search, shell and file tools${mcp.length > 0 ? ` and these MCP servers: ${mcp.join(', ')}` : ''}, but none of this session's connectors, browser or conversation: when a task needs data from a connector (email, documents, calendar, a ticket), fetch it yourself first and put what it needs in the brief. When either plan runs out, the router moves the work to the next best model on the other plan by itself; a run cut off by a limit keeps its changes in the working tree, and sending the same task again continues it.`
+  const head = `- ${GEMINI_TYPE} (Antigravity CLI, up to ${labelOf(best ?? state.models[0] ?? 'gemini')}): runs on the user's Google AI plan, so it spends none of their Claude usage.${claudeNote} Give it a self-contained task with everything it needs in the brief: a feature, a bug with a known cause, tests, a script, edits across a few files${hasStrong ? ', or a hard but self-contained part' : ''}. The router picks the model by the kind of task and how hard it is. Prefer it over the Claude helpers for such tasks; keep a Claude helper for a tiny edit, or for work that needs this session's connectors, browser or conversation. ${tools}`
+  const more = [extras.strengths, extras.nudge].filter((t): t is string => typeof t === 'string' && t !== '')
+  return more.length > 0 ? `${head}\n${more.map(t => t.split('\n').map(l => `  ${l}`).join('\n')).join('\n')}` : head
+}
+
+/**
+ * MCP servers worth adding to agy so the Antigravity helper reaches more by
+ * itself (sources in docs/strengths.md). `args` is what follows `agy` for the
+ * ones that need no account; the rest need a key or an OAuth client the person
+ * sets up, so the router only shows how.
+ */
+export type McpRecipe = { name: string; what: string; args: string[] | null; manual: string | null; needs: string | null }
+
+export const MCP_RECIPES: readonly McpRecipe[] = [
+  {
+    name: 'context7',
+    what: 'up-to-date docs for libraries and frameworks (Upstash)',
+    args: ['mcp', 'add', 'context7', 'https://mcp.context7.com/mcp'],
+    manual: null,
+    needs: null,
+  },
+  {
+    name: 'playwright',
+    what: 'browser automation in Chromium, Firefox and WebKit, end-to-end tests (Microsoft); agy already drives Chrome itself',
+    args: ['mcp', 'add', 'playwright', '--', 'npx', '@playwright/mcp@latest', '--headless', '--isolated'],
+    manual: null,
+    needs: null,
+  },
+  {
+    name: 'github',
+    what: "issues, pull requests and Actions (GitHub's official server)",
+    args: null,
+    manual: 'agy mcp add --header "Authorization: Bearer <token>" --header "X-MCP-Toolsets: repos,issues,pull_requests,actions" github https://api.githubcopilot.com/mcp/',
+    needs: 'a GitHub personal access token',
+  },
+  {
+    name: 'gmail, drive, calendar, docs',
+    what: "Google Workspace (Google's official servers, one per product: https://gmailmcp.googleapis.com/mcp/v1 and so on)",
+    args: null,
+    manual: 'agy mcp add gmail https://gmailmcp.googleapis.com/mcp/v1  (then add an "oauth" block to ~/.gemini/config/mcp_config.json and sign in with /mcp in agy; see developers.google.com/workspace/guides/configure-mcp-servers)',
+    needs: 'an OAuth client in a Google Cloud project with the Workspace MCP services enabled',
+  },
+]
+
+/** `/router gemini connectors`: what agy has, and what is worth adding. */
+export function connectorsText(state: GeminiState): string {
+  const have = state.mcp ?? []
+  const lines = [
+    `MCP servers in agy: ${have.length > 0 ? have.join(', ') : 'none'}`,
+    "This session's connectors (Gmail, Drive, Calendar and the other claude.ai connectors) are signed in through Anthropic and cannot be shared with agy: the lead fetches what a task needs and puts it in the brief.",
+    '',
+    'Worth adding to agy:',
+  ]
+  for (const r of MCP_RECIPES) {
+    const isAdded = r.name.split(/,\s*/).some(n => have.includes(n))
+    const how = isAdded
+      ? 'added'
+      : r.args
+        ? `/router gemini connectors add ${r.name}`
+        : `needs ${r.needs}: ${r.manual}`
+    lines.push(`- ${r.name}: ${r.what}. ${how}`)
+  }
+  return lines.join('\n')
 }
 
 /** The rows `/router gemini` shows. */
@@ -233,7 +332,7 @@ export function geminiStatusText(state: GeminiState, isOn: boolean): string {
     head,
     where,
     runs,
-    'Commands: /router gemini on · off · check · install',
+    'Commands: /router gemini on · off · check · install · connectors',
   ]
     .filter(Boolean)
     .join('\n')

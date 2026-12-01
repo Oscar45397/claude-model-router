@@ -1,5 +1,38 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentSpawnInput, AgentSpawnResult, EngineInterface, Register } from 'claude-code'
+import { kindByRules } from './kinds'
+import type { TaskKind } from './kinds'
+import {
+  addRouteLesson,
+  addToLedger,
+  familyLabel,
+  familyOf,
+  isRouteLesson,
+  nudgeText,
+  noteRouteSuccess,
+  pickAgyModel,
+  readLedger,
+  routeOfAgy,
+  routeOfClaude,
+  strengthsText,
+  usageText,
+} from './routes'
+import type { Ledger, RouteLesson } from './routes'
+import {
+  agyDetails,
+  claudeHelperFor,
+  continueNote,
+  googleOut,
+  isClaudeOut,
+  isCriticalByRules,
+  isQuotaText,
+  markClaude,
+  markGoogle,
+  outUntil,
+  pruneExhausted,
+  readExhausted,
+} from './fallback'
+import type { Exhausted, Interrupted } from './fallback'
 
 import type {
   EffortPreset,
@@ -45,6 +78,10 @@ import {
   installArgv,
   labelOf,
   parseAgyRun,
+  MCP_RECIPES,
+  connectorsText,
+  parseAgyClaude,
+  parseMcpList,
   parseModels,
   pickGeminiModel,
   wrapBrief,
@@ -190,6 +227,11 @@ const SETTINGS_KEY = 'settings'
 const LESSONS_KEY = 'lessons'
 /** The Antigravity CLI as last found, so a new session offers Gemini from its first prompt. */
 const GEMINI_KEY = 'gemini'
+const ROUTE_LESSONS_KEY = 'routeLessons'
+const LEDGER_KEY = 'ledger'
+const EXHAUSTED_KEY = 'exhausted'
+/** How long a run cut off by a usage limit waits to be continued. */
+const INTERRUPTED_MS = 24 * 60 * 60 * 1000
 
 /** Expert runs the lead may start in one turn. */
 const MAX_EXPERTS_PER_TURN = 2
@@ -255,6 +297,24 @@ type Dispatch = {
   advice: Advice | null
   /** A question is in flight. */
   isAsking: boolean
+  /** What kind of work it is, for the usage record. */
+  kind: TaskKind
+  /** Tokens its steps processed, for the usage record. */
+  tokens: number
+  /** Its run was cut off by a Claude usage limit: no lesson, and the next model continues it. */
+  cutByLimit: boolean
+}
+
+/** An Antigravity run: its brief, kind and model, until its outcome is recorded. */
+type AgyDispatch = {
+  task: string
+  kind: TaskKind
+  model: string
+  endedAt: number | null
+  isOk: boolean | null
+  isLearned: boolean
+  /** The Google quota ran out mid-run: no lesson against the model, and the next model continues it. */
+  quotaCut: boolean
 }
 
 /** The lead's turn in progress: what the "go stronger?" evidence is read from. */
@@ -309,6 +369,16 @@ type Memory = {
   geminiPython: string | null | undefined
   /** A check or install of the Antigravity CLI in progress. */
   geminiBusy: Promise<void> | null
+  /** Each Antigravity run's brief, kind and model family, for lessons per model and the usage record. */
+  agyRuns: Map<string, AgyDispatch>
+  /** What the lead is told about strengths and the nudge, worked out once a session so the prompt cache holds. */
+  geminiExtras: { strengths: string | null; nudge: string | null } | null
+  /** Runs a usage limit cut off, by task: the next spawn of the same task continues them. */
+  interrupted: Map<string, Interrupted>
+  /** Agent calls already moved from one plan to the other: never moved back. */
+  rerouted: Set<string>
+  /** Gemini helpers whose Haiku checker hit a Claude usage limit. */
+  wrapperCut: Set<string>
   /** What the overlay add-on card last wrote (hooks/overlay.tsx). */
   card: CardMemory
 }
@@ -547,7 +617,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
     `Gemini helper (${GEMINI_TYPE}, Antigravity CLI): ${settings.gemini ? 'on' : 'off'} · /router gemini for details`,
-    'Commands: /router (the summary) · status · sessions · moves · on · off · advisor on · advisor off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · lessons · forget · reset · /router-ask <question>',
+    'Commands: /router (the summary) · status · sessions · moves · usage · on · off · advisor on · advisor off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · gemini connectors · lessons · forget · reset · /router-ask <question>',
   ].join('\n')
 }
 
@@ -1013,6 +1083,11 @@ export const register: Register = on => {
     isNextTurnAdvice: false,
     geminiRuns: new Map(),
     geminiAgents: new Map(),
+    agyRuns: new Map(),
+    geminiExtras: null,
+    interrupted: new Map(),
+    rerouted: new Set(),
+    wrapperCut: new Set(),
     geminiPython: undefined,
     geminiBusy: null,
     card: newCardMemory(),
@@ -1026,7 +1101,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'router',
       description: 'Helper subagents: a short summary of this and past sessions, plus settings, lessons and moves up',
-      argumentHint: 'status | sessions | moves | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | gemini on|off|check|install | lessons | forget',
+      argumentHint: 'status | sessions | moves | usage | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | gemini on|off|check|install|connectors | lessons | forget',
     })
     await $.command.register({
       name: 'router-ask',
@@ -1046,7 +1121,14 @@ export const register: Register = on => {
     const known = await $.store.get(GEMINI_KEY)
     const g = await read($, geminiAtom)
     if (g.status === 'unknown' && isKnownGemini(known)) {
-      await setGemini($, s => ({ ...s, status: 'ready', path: known.path, models: known.models }))
+      await setGemini($, s => ({
+        ...s,
+        status: 'ready',
+        path: known.path,
+        models: known.models,
+        claudeModels: Array.isArray(known.claudeModels) ? known.claudeModels.filter(m => typeof m === 'string') : [],
+        mcp: Array.isArray(known.mcp) ? known.mcp.filter(m => typeof m === 'string') : [],
+      }))
     }
     if ((await read($, settingsAtom)).gemini && g.status !== 'installing') void checkGemini($, memory)
     await showCard($, memory)
@@ -1106,7 +1188,14 @@ export const register: Register = on => {
 
     const canDelegate = e.tools.some(t => t === 'Agent' || t === 'Task')
     const advisor = settings.advisor ? advisorTier(lead, lead, settings.upTo) : null
-    const gemini = settings.gemini ? geminiLine(await read($, geminiAtom)) : null
+    const g = await read($, geminiAtom)
+    if (settings.gemini && g.status === 'ready' && !memory.geminiExtras) {
+      memory.geminiExtras = {
+        strengths: strengthsText([...g.models, ...(g.claudeModels ?? [])]),
+        nudge: nudgeText(await loadLedger($), await $.clock.now()),
+      }
+    }
+    const gemini = settings.gemini ? geminiLine(g, memory.geminiExtras ?? {}) : null
     const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate, advisor, gemini)
     if (!text) return composed
     return { sections: [...composed.sections, { id: 'model-router:delegation', text, scope: 'session' }] }
@@ -1145,7 +1234,13 @@ export const register: Register = on => {
     }
 
     const settings = await read($, settingsAtom)
-    if (e.subagentType === GEMINI_TYPE) return spawnGemini($, memory, e, next)
+    // A task a usage limit cut off before is continued from its partial changes, whichever model takes it now.
+    e = continued(memory, e, await $.clock.now())
+    if (e.subagentType === GEMINI_TYPE) {
+      const sent = await spawnGemini($, memory, e, next)
+      if (!isReroute(sent)) return sent
+      e = sent.reroute
+    }
     const isFromLead = e.parentAgentId === undefined && !e.fork && e.isTeammate !== true
     if (!settings.enabled || !isFromLead || e.workflow) return next(e)
 
@@ -1159,6 +1254,9 @@ export const register: Register = on => {
     let reason = 'sent by the lead'
     let isRaised = false
     let isLiftedByLesson = false
+    let classifiedKind: TaskKind | undefined
+    let classifiedCritical: boolean | undefined
+    let isCritical = false
 
     if (role === 'expert') {
       // Above the lead only with the expert on, a reason, and the reviewer's yes.
@@ -1202,6 +1300,8 @@ export const register: Register = on => {
           .slice(0, 4)
           .map(m => ({ text: m.lesson.text, minTier: m.lesson.minTier, why: m.lesson.why }))
         const verdict = await classify($, e.prompt, hints)
+        classifiedKind = verdict?.kind
+        classifiedCritical = verdict?.critical
         // Sorting never sends a general-purpose subagent above the lead.
         if (!verdict || rank(verdict.tier) >= rank(parentTier)) return next(e)
         start = verdict.tier
@@ -1223,6 +1323,7 @@ export const register: Register = on => {
             .filter(
               d =>
                 d.endedAt !== null &&
+                !d.cutByLimit &&
                 now - d.endedAt < RESEND_WINDOW_MS &&
                 (d.isClean ? isFailedResend(d.task, e.prompt) : isSameTask(d.task, e.prompt)),
             )
@@ -1272,6 +1373,17 @@ export const register: Register = on => {
           })
         }
       }
+      // Critical work goes to the strongest model for it, never balanced onto a cheaper helper (quick fixes are fully specified).
+      isCritical = role !== 'quick-fix' && (classifiedCritical ?? isCriticalByRules(e.prompt))
+      if (isCritical && rank(parentTier) > rank(tier)) {
+        tier = parentTier
+        reason = 'critical work: the strongest model'
+        isRaised = true
+        lifts.push({
+          reason: 'critical work goes to the strongest model, not a cheaper one',
+          evidence: [`the brief: "${clip(e.prompt.replace(/\s+/g, ' ').trim(), 200)}"`],
+        })
+      }
       // A cheap helper never goes above the lead on the lead's say-so alone: that is the expert's job.
       tier = lower(tier, isLiftedByLesson ? ceiling : parentTier)
       if (lifts.length > 0 && rank(tier) > rank(start)) {
@@ -1284,6 +1396,22 @@ export const register: Register = on => {
           reason: lifts.map(l => l.reason).join('; '),
           evidence: lifts.flatMap(l => l.evidence),
         })
+      }
+
+      // Claude's usage limit for this tier ran out: the Antigravity helper takes it on the Google plan.
+      if (!memory.rerouted.has(e.tool_use_id) && isClaudeOut(await loadExhausted($), tier, now)) {
+        const g = await read($, geminiAtom)
+        if (settings.gemini && g.status === 'ready' && g.path) {
+          memory.rerouted.add(e.tool_use_id)
+          const kind = classifiedKind ?? kindByRules(e.prompt)
+          const sent = await spawnGemini($, memory, { ...e, subagentType: GEMINI_TYPE, model: undefined }, next, {
+            tier,
+            kind,
+            critical: isCritical,
+            reason: `Claude ${LABEL[tier]} is out of usage`,
+          })
+          if (!isReroute(sent)) return sent
+        }
       }
 
       // A follow-up on files a finished helper still has loaded goes to that helper, on the same tier.
@@ -1332,6 +1460,9 @@ export const register: Register = on => {
       advisedOn: null,
       advice: null,
       isAsking: false,
+      kind: classifiedKind ?? kindByRules(e.prompt),
+      tokens: 0,
+      cutByLimit: false,
     })
     await update($, statsAtom, s => ({
       ...s,
@@ -1402,6 +1533,7 @@ export const register: Register = on => {
       const spent = costOf(usage, usage.model)
       const saved = costOf(usage, d.parentModel) - spent
       const tokens = contextOf(usage)
+      d.tokens += tokens
       await update($, statsAtom, s => ({
         ...s,
         savedUsd: s.savedUsd + saved,
@@ -1469,6 +1601,30 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // A model call that failed on a usage limit: that Claude tier is out until its reset, and its run is continued elsewhere.
+  on('classic.StopFailure', async ($, e, next) => {
+    const result = await next(e)
+    try {
+      const said = `${e.error_details ?? ''}\n${e.last_assistant_message ?? ''}`
+      const isLimit = e.error === 'billing_error' || (e.error === 'rate_limit' && isQuotaText(said))
+      if (isLimit) {
+        const d = e.agent_id ? memory.dispatches.get(e.agent_id) : undefined
+        if (e.agent_id && memory.geminiAgents.has(e.agent_id)) {
+          memory.wrapperCut.add(e.agent_id)
+          await claudeRanOut($, memory, 'haiku', null, said)
+        } else if (d) {
+          if (!d.cutByLimit) await claudeRanOut($, memory, d.tier, d, said)
+        } else if (!e.agent_id) {
+          const lead = tierOf(await $.session.model())
+          if (lead) await claudeRanOut($, memory, lead, null, said)
+        }
+      }
+    } catch (error) {
+      $.ui.log(`model-router: usage limit not recorded (${String(error)})`, { to: 'debug' })
+    }
+    return result
+  })
+
   // A run stopped or failed in the background may end without a turn of its own ending.
   on('agent.report', async ($, e, next) => {
     const result = await next(e)
@@ -1514,6 +1670,9 @@ export const register: Register = on => {
       return { text: sessionsText(await allSessions($, memory, id), id, await $.clock.now()), isTextDisplayOnly: true }
     }
     if (arg === 'moves') return { text: await movesList($, memory), isTextDisplayOnly: true }
+    if (arg === 'usage') {
+      return { text: usageText(await loadLedger($), await $.clock.now(), await loadRouteLessons($)), isTextDisplayOnly: true }
+    }
     if (arg === 'gemini' || arg.startsWith('gemini ')) {
       return { text: await geminiCommand($, memory, arg.slice('gemini'.length).trim()), isTextDisplayOnly: true }
     }
@@ -1730,6 +1889,15 @@ async function afterHelperRun(
   isError: boolean,
 ): Promise<void> {
   d.endedAt = await $.clock.now()
+  // Cut off by a Claude usage limit: not the model's failure. Counted, no lesson, and the next spawn continues it.
+  if (d.cutByLimit || (isError && isQuotaText(answer))) {
+    if (!d.cutByLimit) await claudeRanOut($, memory, d.tier, d, answer)
+    d.isClean = false
+    d.isLearned = true
+    await recordRun($, routeOfClaude(d.tier), d.kind, null, d.tokens)
+    d.tokens = 0
+    return
+  }
   const handoff = HANDOFF.exec(answer)?.[1]?.trim()
   const signals: string[] = []
   // Stuck on the tier it finished on: the same failure again and again, or most actions failing.
@@ -1739,6 +1907,8 @@ async function afterHelperRun(
   if (isError) signals.push(`${LABEL[d.tier]} hit an error`)
   if (stuck) signals.push(`${LABEL[d.tier]} got stuck: ${stuck.reason}`)
   d.isClean = signals.length === 0 && d.struggled === null
+  await recordRun($, routeOfClaude(d.tier), d.kind, d.isClean, d.tokens)
+  d.tokens = 0
 
   if (signals.length === 0) {
     // A lifted task that ran cleanly and quickly counts toward lowering its lesson.
@@ -1827,7 +1997,7 @@ function noteFile(memory: Memory, e: { tool: string; agentId?: string }, isDone:
 
 // ---------------------------------------------------------------- Gemini (Antigravity CLI)
 
-function isKnownGemini(v: unknown): v is { path: string; models: string[] } {
+function isKnownGemini(v: unknown): v is { path: string; models: string[]; claudeModels?: unknown[]; mcp?: unknown[] } {
   if (typeof v !== 'object' || v === null) return false
   const o = v as Record<string, unknown>
   return typeof o.path === 'string' && Array.isArray(o.models) && o.models.every(m => typeof m === 'string') && o.models.length > 0
@@ -1852,15 +2022,19 @@ function checkGemini($: EngineInterface, memory: Memory): Promise<void> {
       }
       const listed = await $.process.run([path, 'models'], { timeoutMs: 60_000 })
       const models = parseModels(listed.stdout)
+      const claudeModels = parseAgyClaude(listed.stdout)
       const error = listed.exitCode === 0 ? null : (listed.stderr || listed.stdout).trim().slice(-300) || null
+      const mcp = models.length > 0 ? await agyMcpServers($, path) : []
       await setGemini($, g => ({
         ...g,
         status: models.length > 0 ? 'ready' : 'signed-out',
         path,
         models,
+        claudeModels,
+        mcp,
         error,
       }))
-      await $.store.set(GEMINI_KEY, models.length > 0 ? { path, models } : null)
+      await $.store.set(GEMINI_KEY, models.length > 0 ? { path, models, claudeModels, mcp } : null)
       if (models.length > 0) $.ui.log(`model-router: Gemini helper ready (${models.length} Gemini models via ${path})`, { to: 'debug' })
     } catch (error) {
       // The module may be unloading: then nothing is left to tell.
@@ -1904,12 +2078,21 @@ async function installGemini($: EngineInterface, memory: Memory): Promise<string
 }
 
 /** The Gemini helper's spawn: off or not set up refuses; otherwise pick the model, write the brief to a file, and run it on Haiku. */
+/** What the router already knows about a brief moved here from a Claude helper: no second Haiku call. */
+type Known = { tier: RouterTier; kind: TaskKind; critical: boolean; reason: string }
+
+/** A Gemini spawn that the Google plan's quota cannot take: run it as this Claude helper spawn instead. */
+type Reroute = { reroute: AgentSpawnInput }
+
+const isReroute = (r: AgentSpawnResult | Reroute): r is Reroute => 'reroute' in r
+
 async function spawnGemini(
   $: EngineInterface,
   memory: Memory,
   e: AgentSpawnInput,
   next: (e: AgentSpawnInput) => Promise<AgentSpawnResult>,
-): Promise<AgentSpawnResult> {
+  known: Known | null = null,
+): Promise<AgentSpawnResult | Reroute> {
   const settings = await read($, settingsAtom)
   const g = await read($, geminiAtom)
   const refuse = (deny: string): AgentSpawnResult => ({ deny })
@@ -1920,11 +2103,53 @@ async function spawnGemini(
     return refuse(`The Gemini helper is not set up: ${geminiStatusText(g, true).split('\n')[1] ?? 'not checked yet'} Use a Claude helper meanwhile.`)
   }
 
-  // How hard the task is picks the Gemini model, as it picks a Claude tier.
-  const verdict = await classify($, e.prompt, [])
-  const tier: RouterTier = verdict?.tier ?? 'sonnet'
-  const model = pickGeminiModel(tier, g.models)
-  if (!model) return refuse('No Gemini model is available on this account. Use a Claude helper.')
+  // The kind of task, how hard and how critical it is pick the model, from the strengths sheet and what failed before.
+  const verdict = known ? null : await classify($, e.prompt, [])
+  const tier: RouterTier = known?.tier ?? verdict?.tier ?? 'sonnet'
+  const kind: TaskKind = known?.kind ?? verdict?.kind ?? kindByRules(e.prompt)
+  const critical = known?.critical ?? verdict?.critical ?? isCriticalByRules(e.prompt)
+  const now = await $.clock.now()
+  // The same task sent again after an Antigravity run finished it: that model did not do the job.
+  const earlier = [...memory.agyRuns.values()]
+    .filter(
+      r =>
+        r.endedAt !== null &&
+        !r.quotaCut &&
+        now - r.endedAt < RESEND_WINDOW_MS &&
+        (r.isOk ? isFailedResend(r.task, e.prompt) : isSameTask(r.task, e.prompt)),
+    )
+    .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]
+  if (earlier && !earlier.isLearned) {
+    earlier.isLearned = true
+    await saveRouteLessons($, addRouteLesson(await loadRouteLessons($), earlier.task, earlier.kind, familyOf(earlier.model), 'the lead sent it again', now))
+  }
+  const out = googleOut(await loadExhausted($), now)
+  const pick = pickAgyModel(tier, kind, [...g.models, ...(g.claudeModels ?? [])], {
+    lessons: await loadRouteLessons($),
+    task: e.prompt,
+    out,
+    critical,
+  })
+  // The Google quota is out for the models that fit: the next best model is a Claude helper, unless Claude is what ran out.
+  const isQuotaBound = pick === null ? out.length > 0 : pick.isWeaker && pick.outOfQuota.length > 0
+  if (isQuotaBound && !memory.rerouted.has(e.tool_use_id)) {
+    memory.rerouted.add(e.tool_use_id)
+    const parentTier = tierOf(e.parentModel) ?? tierOf(await $.session.model()) ?? 'opus'
+    const onClaude = lower(critical ? parentTier : tier, parentTier)
+    const helper = claudeHelperFor(onClaude)
+    const why = `the Google plan's quota is out for ${(pick?.outOfQuota.length ? pick.outOfQuota : out).map(familyLabel).join(', ')}`
+    $.ui.log(`↪ "${clip(e.description, 50)}" runs on Claude ${LABEL[onClaude]} instead: ${why}`)
+    await noteLast($, e.description, onClaude, 'sent', `Google quota out: ${LABEL[onClaude]} instead`)
+    return {
+      reroute: {
+        ...e,
+        subagentType: helper === 'quick-fix' ? QUICK_FIX_TYPE : WORKER_TYPE,
+        model: onClaude,
+      },
+    }
+  }
+  if (!pick) return refuse('No Gemini model is available on this account. Use a Claude helper.')
+  const model = pick.model
 
   const dir = await geminiDir($)
   const runKey = `${(await $.clock.now()).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -1940,6 +2165,7 @@ async function spawnGemini(
   const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath, stream), model, e.prompt) })
   if (result.deny !== undefined || result.agentId === undefined) return result
   memory.geminiRuns.set(result.agentId, tier)
+  memory.agyRuns.set(result.agentId, { task: e.prompt, kind, model, endedAt: null, isOk: null, isLearned: false, quotaCut: false })
   const sessionId = await $.session.id()
   const record = newRecord(sessionId, runKey, result.agentId, e.description || clip(e.prompt, 60), model, tier, await $.clock.now())
   const run: GeminiRun = { record, file: agentsFile, briefPath, run: null, counted: false }
@@ -1947,7 +2173,7 @@ async function spawnGemini(
   await writeAgent($, run)
   await setGemini($, s => ({ ...s, runs: s.runs + 1 }))
   await noteLast($, e.description, tier, 'sent', `Gemini: ${labelOf(model)}`)
-  $.ui.log(`↘ ${labelOf(model)} (Antigravity CLI) on "${clip(e.description, 50)}": ${verdict?.reason ?? 'sent by the lead'}`)
+  $.ui.log(`↘ ${labelOf(model)} (Antigravity CLI) on "${clip(e.description, 50)}": ${kind}, ${known ? `${known.reason}; ` : ''}${pick.why}`)
   return result
 }
 
@@ -1964,13 +2190,38 @@ async function noteGeminiRun(
   result: unknown,
   e: Record<string, unknown>,
 ): Promise<void> {
-  const out = result as { stdout?: string } | undefined
-  const run = parseAgyRun(out?.stdout ?? '')
+  const out = result as { stdout?: string; stderr?: string } | undefined
+  const stdout = out?.stdout ?? ''
+  const run = parseAgyRun(stdout)
   const tracked = memory.geminiAgents.get(agentId)
   const isAgy = run !== null || (tracked !== undefined && isAgyCall(tracked, e))
   if (!isAgy) return
   if (run) await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + savedBy(run, tier) }))
   if (!tracked) return
+  // Nothing is lost: agy's result is kept beside its brief, whatever happens to the helper next.
+  try {
+    await $.fs.write(tracked.briefPath.replace(/\.md$/, '.result.json'), stdout || (out?.stderr ?? ''))
+  } catch {
+    // the result still reaches the helper
+  }
+  // The Google quota ran out mid-run: that model is out until its reset, and the next spawn of the task continues it.
+  const a = memory.agyRuns.get(agentId)
+  const details = agyDetails(stdout)
+  const said = `${details.response}\n${out?.stderr ?? ''}${run ? '' : `\n${stdout}`}`
+  if (a && run?.status !== 'SUCCESS' && isQuotaText(said)) {
+    const now = await $.clock.now()
+    a.quotaCut = true
+    await saveExhausted($, markGoogle(await loadExhausted($), familyOf(a.model), outUntil(said, now)))
+    memory.interrupted.set(keyOf(a.task), {
+      task: a.task,
+      plan: 'google',
+      model: labelOf(a.model),
+      progress: details.response,
+      conversationId: details.conversationId,
+      at: now,
+    })
+    $.ui.log(`⏸ The Google plan's quota for ${familyLabel(familyOf(a.model))} ran out mid-run; its changes stay in the working tree and the next model continues them`)
+  }
   tracked.run = run ?? tracked.run
   const r = tracked.record
   if (run) r.tokens = tokensOf(run)
@@ -2012,11 +2263,126 @@ async function endGeminiRun(
   const now = await $.clock.now()
   r.updated = now / 1000
   await writeAgent($, tracked)
+  // The Haiku helper checking Gemini's work hit a Claude usage limit: Gemini's own result decides, and it is kept.
+  const isWrapperCut = memory.wrapperCut.has(agentId) || (how === 'error' && isQuotaText(answer))
+  if (isWrapperCut) {
+    memory.wrapperCut.delete(agentId)
+    const finished = tracked.run?.status === 'SUCCESS'
+    if (finished) {
+      r.status = 'done'
+      r.activity = 'Gemini finished; Claude ran out before checking it'
+      await writeAgent($, tracked)
+      $.ui.toast(`Gemini finished "${clip(r.name, 40)}", but Claude hit its usage limit before checking it. The changes are in the working tree; agy's result is in ${tracked.briefPath.replace(/\.md$/, '.result.json')}.`)
+    }
+    await learnFromAgyRun($, memory, agentId, finished ? true : null, tracked.run, now, r.activity)
+  } else {
+    await learnFromAgyRun($, memory, agentId, r.status === 'stopped' ? null : r.status === 'done', tracked.run, now, r.activity)
+  }
   try {
     await addUsage($, r.session_id, now, tracked.run, tracked.run ? savedBy(tracked.run, r.tier) : 0, r.status === 'failed')
     await writeGeminiCard($)
   } catch (error) {
     $.ui.log(`model-router: Gemini totals not written (${String(error)})`, { to: 'debug' })
+  }
+}
+
+/** An Antigravity run ended: into the usage record, and a lesson for its model when it failed. Never fails the run. */
+async function learnFromAgyRun(
+  $: EngineInterface,
+  memory: Memory,
+  agentId: string,
+  isOk: boolean | null,
+  run: AgyRun | null,
+  now: number,
+  why: string,
+): Promise<void> {
+  const a = memory.agyRuns.get(agentId)
+  if (!a || isOk === null) return
+  try {
+    a.endedAt = now
+    a.isOk = isOk
+    // A run the quota cut off says nothing about the model: counted, but neither a success nor a lesson.
+    if (a.quotaCut) {
+      await recordRun($, routeOfAgy(a.model), a.kind, null, run ? run.tokensIn + run.tokensOut : 0)
+      return
+    }
+    await recordRun($, routeOfAgy(a.model), a.kind, isOk, run ? run.tokensIn + run.tokensOut : 0)
+    const lessons = await loadRouteLessons($)
+    if (isOk) {
+      await saveRouteLessons($, noteRouteSuccess(lessons, a.task, a.kind, familyOf(a.model)))
+    } else if (!a.isLearned) {
+      a.isLearned = true
+      await saveRouteLessons($, addRouteLesson(lessons, a.task, a.kind, familyOf(a.model), clip(why, 60), now))
+      $.ui.log(`model-router learned: ${labelOf(a.model)} failed at ${a.kind} work like "${clip(a.task.replace(/\s+/g, ' ').trim(), 60)}"`, { to: 'debug' })
+    }
+  } catch (error) {
+    $.ui.log(`model-router: Antigravity run not recorded (${String(error)})`, { to: 'debug' })
+  }
+}
+
+async function loadExhausted($: EngineInterface): Promise<Exhausted> {
+  return pruneExhausted(readExhausted(await $.store.get(EXHAUSTED_KEY)), await $.clock.now())
+}
+
+async function saveExhausted($: EngineInterface, ex: Exhausted): Promise<void> {
+  await $.store.set(EXHAUSTED_KEY, ex)
+}
+
+/** A Claude usage limit hit `tier`: out until its reset, and the helper's run (when there is one) is continued by the next model. */
+async function claudeRanOut($: EngineInterface, memory: Memory, tier: RouterTier, d: Dispatch | null, said: string): Promise<void> {
+  const now = await $.clock.now()
+  await saveExhausted($, markClaude(await loadExhausted($), tier, outUntil(said, now)))
+  if (d) {
+    d.cutByLimit = true
+    memory.interrupted.set(keyOf(d.task), { task: d.task, plan: 'claude', model: LABEL[d.tier], progress: said, conversationId: null, at: now })
+  }
+  $.ui.log(`⏸ Claude ${LABEL[tier]} hit its usage limit${d ? `; "${clip(d.description, 40)}" is continued by the next model from its partial changes` : ''}`)
+}
+
+/** A brief for a task a usage limit cut off gets the note to continue from the partial changes, once. */
+function continued(memory: Memory, e: AgentSpawnInput, now: number): AgentSpawnInput {
+  for (const [key, i] of memory.interrupted) {
+    if (now - i.at > INTERRUPTED_MS) {
+      memory.interrupted.delete(key)
+      continue
+    }
+    if (key === keyOf(e.prompt) || isSameTask(i.task, e.prompt)) {
+      memory.interrupted.delete(key)
+      return { ...e, prompt: `${continueNote(i)}${e.prompt}` }
+    }
+  }
+  return e
+}
+
+async function loadLedger($: EngineInterface): Promise<Ledger> {
+  return readLedger(await $.store.get(LEDGER_KEY))
+}
+
+/** One finished helper run into the usage record across sessions. Never fails the run. */
+async function recordRun($: EngineInterface, route: string, kind: TaskKind, isOk: boolean | null, tokens: number): Promise<void> {
+  try {
+    await $.store.set(LEDGER_KEY, addToLedger(await loadLedger($), await $.clock.now(), route, kind, isOk, tokens))
+  } catch (error) {
+    $.ui.log(`model-router: usage not recorded (${String(error)})`, { to: 'debug' })
+  }
+}
+
+async function loadRouteLessons($: EngineInterface): Promise<RouteLesson[]> {
+  const stored = await $.store.get(ROUTE_LESSONS_KEY)
+  return Array.isArray(stored) ? stored.filter(isRouteLesson) : []
+}
+
+async function saveRouteLessons($: EngineInterface, lessons: RouteLesson[]): Promise<void> {
+  await $.store.set(ROUTE_LESSONS_KEY, lessons)
+}
+
+/** The MCP servers configured in agy; none when it cannot say. */
+async function agyMcpServers($: EngineInterface, path: string): Promise<string[]> {
+  try {
+    const listed = await $.process.run([path, 'mcp', 'list'], { timeoutMs: 20_000 })
+    return listed.exitCode === 0 ? parseMcpList(listed.stdout) : []
+  } catch {
+    return []
   }
 }
 
@@ -2113,7 +2479,23 @@ async function writeGeminiCard($: EngineInterface): Promise<void> {
   if (card) await $.fs.write(`${overlay}/addons/${CARD_ID}.json`, JSON.stringify(card))
 }
 
+/** Adds one of the recipes that need no account to agy, then lists agy's servers again. Started only by the person. */
+async function addConnector($: EngineInterface, memory: Memory, name: string): Promise<string> {
+  const g = await read($, geminiAtom)
+  const recipe = MCP_RECIPES.find(r => r.name === name)
+  if (!recipe) return `No recipe called "${name}". ${connectorsText(g)}`
+  if (!recipe.args) return `${recipe.name} needs ${recipe.needs}, so add it yourself: ${recipe.manual}`
+  if (!g.path) return 'The Antigravity CLI is not set up: /router gemini check first.'
+  const ran = await $.process.run([g.path, ...recipe.args], { timeoutMs: 60_000 })
+  if (ran.exitCode !== 0) return `agy could not add ${recipe.name}: ${(ran.stderr || ran.stdout).trim().slice(-300)}`
+  const mcp = await agyMcpServers($, g.path)
+  await setGemini($, s => ({ ...s, mcp }))
+  await $.store.set(GEMINI_KEY, { path: g.path, models: g.models, claudeModels: g.claudeModels ?? [], mcp })
+  return `Added ${recipe.name} to agy. The Antigravity helper can use it from the next session (the lead is told in its instructions).\n\n${connectorsText({ ...g, mcp })}`
+}
+
 async function geminiCommand($: EngineInterface, memory: Memory, sub: string): Promise<string> {
+  if (sub.startsWith('connectors add ')) return addConnector($, memory, sub.slice('connectors add '.length).trim())
   let note = ''
   switch (sub) {
     case 'on':
@@ -2131,6 +2513,8 @@ async function geminiCommand($: EngineInterface, memory: Memory, sub: string): P
     case 'install':
       note = await installGemini($, memory)
       break
+    case 'connectors':
+      return connectorsText(await read($, geminiAtom))
     case '':
       break
     default:

@@ -5,7 +5,10 @@ import type { On } from 'claude-code'
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
-import { agyCommand, canStream, findAgyArgv, installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { kindByRules } from '../hooks/kinds'
+import { isCriticalByRules, isQuotaText, outUntil } from '../hooks/fallback'
+import { addRouteLesson, addToLedger, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
 import { addRun, buildUsageCard, dayOf, finalActivity, finalStatus, readUsage } from '../hooks/gemini-overlay'
 import {
   addLesson,
@@ -73,6 +76,8 @@ type Seen = {
   ran: string[][]
   /** Whether a python3 is found for agy's live filter. */
   python: boolean
+  /** What `agy mcp list` prints. */
+  mcpList?: string
 }
 
 const BY_HAND = {
@@ -246,6 +251,11 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
       seen.agy = 'ready'
       return done(0, 'installed')
     }
+    if (e.argv[1] === 'mcp' && e.argv[2] === 'add') {
+      seen.mcpList = `${seen.mcpList ?? ''}${e.argv[3]}: ${e.argv.slice(4).join(' ')}\n`
+      return done(0, `Added ${e.argv[3]}`)
+    }
+    if (e.argv[1] === 'mcp') return done(0, seen.mcpList ?? 'No MCP servers configured.\n')
     if (e.argv[1] === 'models') {
       if (seen.agy === 'signed-out') return done(1, '', 'not signed in')
       const neon = seen.agy === 'neon-less' ? '' : 'gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
@@ -257,6 +267,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('agent.report', (_, e) => ({ text: e.text }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('classic.StopFailure', () => ({}) as never)
 
   return seen
 }
@@ -1628,8 +1639,8 @@ describe('Gemini runs in the claude-overlay', () => {
     expect(lastSpawn(seen)?.prompt).not.toContain('agy_stream.py')
     expect(agentRecord(seen)?.status).toBe('working')
 
-    delete seen.files[`${OVERLAY}/state.json`]
-    for (const [path] of agentFiles(seen)) delete seen.files[path]
+    // The overlay is removed: its whole folder goes, including the cards written while it was there.
+    for (const path of Object.keys(seen.files)) if (path.startsWith(OVERLAY)) delete seen.files[path]
     seen.python = true
     const ranBefore = seen.ran.length
     await spawnAs($, OPUS, GEMINI, 'Add a --quiet flag to cli.ts')
@@ -1933,5 +1944,319 @@ describe('the advisor', () => {
     if (failed) noteAction(log, failed)
     expect(failuresOf(log, 2)).toEqual(['--- `npm test` ---\nFAIL src/date.test.ts\nExpected 10:05, got 10:00'])
     expect(actionOf({ tool: ASK_TOOL, question: 'q' }, { result: 'a' })).toBeNull()
+  })
+})
+
+describe('routing by strength', () => {
+  const checked = ($: Engine) => $.command.run({ command: 'router', args: 'gemini check', ...BY_HAND })
+  const ALL = [
+    'gemini-4-neon-medium',
+    'gemini-4-neon-high',
+    'gemini-4-neon-xhigh',
+    'gemini-4-carbon-high',
+    'gemini-4-hydrogen-low',
+    'gemini-4-hydrogen-medium',
+    'gemini-4-hydrogen-high',
+    'gemini-4-hydrogen-xhigh',
+    'claude-opus-5-5-high',
+    'claude-sonnet-5-5-medium',
+    'claude-sonnet-5-5-high',
+  ]
+  const endTurn = ($: Engine, agentId: string, answer: string) =>
+    $.turn.complete({ turnId: `r-${agentId}`, agentId, answer, durationMs: 500, isAborted: false, reason: 'answer' })
+  const SUCCESS = '{"conversation_id":"c","status":"SUCCESS","response":"ok","usage":{"input_tokens":1000,"output_tokens":500,"thinking_tokens":0,"cache_read_tokens":0}}'
+  const agyRan = ($: Engine, agentId: string) =>
+    $.tool.call({ tool: 'Bash', command: 'agy -p ...', agentId } as Parameters<Engine['tool']['call']>[0])
+
+  test('the classifier names a kind; an older reply without one still parses', () => {
+    expect(parseVerdict('opus | ui | landing page redesign')).toEqual({ tier: 'opus', kind: 'ui', reason: 'landing page redesign' })
+    expect(parseVerdict('sonnet | small feature')).toEqual({ tier: 'sonnet', reason: 'small feature' })
+    expect(parseVerdict('haiku|mechanical|typo')).toEqual({ tier: 'haiku', kind: 'mechanical', reason: 'typo' })
+    expect(kindByRules('Restyle the settings screen in SwiftUI')).toBe('ui')
+    expect(kindByRules('Add the new keys to the nested YAML config')).toBe('structured')
+    expect(kindByRules('Add a --verbose flag')).toBe('feature')
+    expect(classifyByRules('Fix the typo in README')?.kind).toBe('mechanical')
+  })
+
+  test('the sheet picks by kind from the evidence: hard UI work to Claude Opus on the Google plan, huge inputs to Neon', () => {
+    expect(pickAgyModel('opus', 'ui', ALL)?.model).toBe('claude-opus-5-5-high')
+    expect(pickAgyModel('sonnet', 'ui', ALL)?.model).toBe('gemini-4-neon-medium')
+    expect(pickAgyModel('opus', 'long', ALL)?.model).toBe('gemini-4-neon-high')
+    expect(pickAgyModel('opus', 'research', ALL)?.model).toBe('gemini-4-neon-high')
+    expect(pickAgyModel('sonnet', 'refactor', ALL)?.model).toBe('claude-sonnet-5-5-high')
+    // Without agy's Claude models, the Gemini pick for the kind.
+    expect(pickAgyModel('opus', 'ui', ALL.filter(m => m.startsWith('gemini')))?.model).toBe('gemini-4-neon-high')
+    // Kinds without evidence of a difference follow how hard the task is.
+    expect(pickAgyModel('opus', 'structured', ALL)?.model).toBe('gemini-4-neon-high')
+    expect(pickAgyModel('sonnet', 'script', ALL)?.model).toBe('gemini-4-hydrogen-high')
+    expect(pickAgyModel('opus', null, ALL)?.model).toBe('gemini-4-neon-high')
+    expect(pickAgyModel('opus', 'ui', [])).toBeNull()
+  })
+
+  test('critical work goes to the strongest model for its kind, at least the hard-work level', () => {
+    expect(pickAgyModel('sonnet', 'feature', ALL)?.model).toBe('gemini-4-hydrogen-high')
+    const critical = pickAgyModel('sonnet', 'feature', ALL, { critical: true })
+    expect(critical?.model).toBe('gemini-4-neon-high')
+    expect(critical?.why).toContain('critical')
+    expect(pickAgyModel('haiku', 'ui', ALL, { critical: true })?.model).toBe('claude-opus-5-5-high')
+    // The hardest stays the hardest.
+    expect(pickAgyModel('fable', 'long', ALL, { critical: true })?.model).toBe('gemini-4-neon-xhigh')
+    expect(parseVerdict('sonnet | feature | critical | payment webhook')).toEqual({ tier: 'sonnet', kind: 'feature', critical: true, reason: 'payment webhook' })
+    expect(parseVerdict('sonnet | feature | normal | add a flag')).toEqual({ tier: 'sonnet', kind: 'feature', critical: false, reason: 'add a flag' })
+    expect(isCriticalByRules('Fix the refund amount in the Stripe payment webhook')).toBe(true)
+    expect(isCriticalByRules('Add a --verbose flag to cli.ts')).toBe(false)
+  })
+
+  test('a model that failed at a similar task is passed over for one about as strong, never a weaker one', () => {
+    const task = 'Redesign the onboarding screen layout with a hero card and gradient buttons'
+    const lessons = addRouteLesson([], task, 'ui', 'claude-opus-5-5', 'Handed back: layout broke', 1000)
+    const pick = pickAgyModel('opus', 'ui', ALL, { lessons, task: 'Redesign the onboarding screen layout with gradient buttons' })
+    expect(pick?.model).toBe('gemini-4-neon-high')
+    expect(pick?.avoided).toEqual(['claude-opus-5-5'])
+    expect(pick?.why).toContain('Claude Opus 5.5 failed at a similar task')
+    // A different kind of task, or an unrelated brief, is not affected.
+    expect(pickAgyModel('opus', 'debug', ALL, { lessons, task })?.model).toBe('claude-opus-5-5-high')
+    expect(pickAgyModel('opus', 'ui', ALL, { lessons, task: 'Write the pricing table component tests' })?.model).toBe('claude-opus-5-5-high')
+    // Neon failing at research moves to Carbon, not down to Hydrogen.
+    const n = addRouteLesson([], 'Research the GDPR rules for storing analytics events', 'research', 'gemini-4-neon', 'failed', 1000)
+    expect(pickAgyModel('opus', 'research', ALL, { lessons: n, task: 'Research the GDPR rules for storing analytics events' })?.model).toBe('gemini-4-carbon-high')
+    // Hydrogen failing at routine UI work moves to Sonnet, as strong or stronger.
+    const h = addRouteLesson([], task, 'ui', 'gemini-4-hydrogen', 'failed', 1000)
+    expect(pickAgyModel('sonnet', 'ui', ALL.filter(m => m !== 'gemini-4-neon-medium'), { lessons: h, task })?.model).toBe('claude-sonnet-5-5-high')
+  })
+
+  test('a family out of Google quota is skipped for one as strong; with nothing as strong left the pick says so', () => {
+    const neonOut = pickAgyModel('opus', 'long', ALL, { out: ['gemini-4-neon'] })
+    expect(neonOut?.model).toBe('gemini-4-carbon-high')
+    expect(neonOut?.outOfQuota).toEqual(['gemini-4-neon'])
+    expect(neonOut?.isWeaker).toBe(false)
+    const allOut = pickAgyModel('opus', 'long', ALL, { out: ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'] })
+    expect(allOut?.isWeaker).toBe(true)
+    expect(allOut?.outOfQuota).toEqual(['gemini-4-neon', 'gemini-4-carbon'])
+    expect(isQuotaText('Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon')).toBe(true)
+    expect(isQuotaText("You've hit your usage limit · resets in 2h")).toBe(true)
+    expect(isQuotaText('Added a rate limiter middleware to the API')).toBe(false)
+    expect(outUntil('quota exceeded, retry after 90s', 0)).toBe(90_000)
+    expect(outUntil('usage limit reached, resets in 2 hours', 0)).toBe(7_200_000)
+    expect(outUntil('quota exceeded', 0)).toBe(3_600_000)
+  })
+
+  test('lessons per model: a repeat adds a hit, clean runs drop it, unconfirmed ones expire', () => {
+    const task = 'Restyle the settings screen with the new theme colors'
+    let lessons = addRouteLesson([], task, 'ui', 'gemini-4-hydrogen', 'failed', 1000)
+    lessons = addRouteLesson(lessons, task, 'ui', 'gemini-4-hydrogen', 'failed again', 2000)
+    expect(lessons).toHaveLength(1)
+    expect(lessons[0]?.hits).toBe(2)
+    for (let i = 0; i < 2; i += 1) lessons = noteRouteSuccess(lessons, task, 'ui', 'gemini-4-hydrogen')
+    expect(lessons).toHaveLength(1)
+    lessons = noteRouteSuccess(lessons, task, 'ui', 'gemini-4-hydrogen')
+    expect(lessons).toHaveLength(0)
+    const once = addRouteLesson([], task, 'ui', 'gemini-4-hydrogen', 'failed', 0)
+    expect(addRouteLesson(once, 'Write a bash backup script', 'script', 'gemini-4-hydrogen', 'x', 31 * 86_400_000)).toHaveLength(1)
+  })
+
+  test('the usage record splits runs between the plans; the nudge comes only when Gemini is barely used', () => {
+    const day = 86_400_000
+    const now = 40 * day
+    let ledger = EMPTY_LEDGER
+    for (let i = 0; i < 9; i += 1) ledger = addToLedger(ledger, now - (i % 3) * day, 'claude:sonnet', 'feature', true, 1000)
+    ledger = addToLedger(ledger, now, 'agy:gemini-4-hydrogen', 'script', true, 500)
+    expect(googleShare(ledger, now)).toEqual({ share: 0.1, runs: 10 })
+    expect(nudgeText(ledger, now)).toContain('only 10% of 10 helper runs')
+    // Balanced enough, or too little to go on: no nudge.
+    for (let i = 0; i < 4; i += 1) ledger = addToLedger(ledger, now, 'agy:gemini-4-neon', 'ui', true, 500)
+    expect(nudgeText(ledger, now)).toBeNull()
+    expect(nudgeText(addToLedger(EMPTY_LEDGER, now, 'claude:sonnet', 'feature', true, 0), now)).toBeNull()
+    // Days older than 30 are dropped.
+    const old = addToLedger(EMPTY_LEDGER, 0, 'claude:opus', 'debug', false, 0)
+    expect(Object.keys(addToLedger(old, now, 'claude:haiku', 'mechanical', true, 0).days)).toEqual(['1970-02-10'])
+    const text = usageText(ledger, now, [])
+    expect(text).toContain('Last 7 days: Google plan 36% · Claude 64% of 14 runs')
+    expect(text).toContain('Claude Sonnet helper')
+    expect(text).toContain('Gemini 4 Neon (Google plan)')
+  })
+
+  test('agy lists Claude models and MCP servers; labels name the plan', () => {
+    const listed = 'Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\nclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\ngemini-pro-orchestrator\tOrchestrator\n'
+    expect(parseModels(listed)).toEqual(['gemini-4-neon-high'])
+    expect(parseAgyClaude(listed)).toEqual(['claude-opus-5-5-high', 'claude-sonnet-5-5-low'])
+    expect(labelOf('claude-opus-5-5-high')).toBe('Claude Opus 5.5 (high, Google plan)')
+    expect(parseMcpList('No MCP servers configured.\n')).toEqual([])
+    expect(parseMcpList('playwright: npx @playwright/mcp@latest (stdio) - enabled\ngithub: https://api.githubcopilot.com/mcp/ (http)\n')).toEqual([
+      'playwright',
+      'github',
+    ])
+    expect(strengthsText(ALL)).toContain('visual and UI design: Claude Opus 5.5')
+    expect(strengthsText(ALL)).toContain('reading very large codebases or files: Gemini 4 Neon')
+    expect(strengthsText(ALL)).not.toContain('structured')
+    expect(strengthsText(ALL)).toContain('Critical work')
+  })
+
+  test('a spawn picks by kind, runs Claude Opus through agy for hard UI work, and the lead hears the strengths', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | ui | normal | landing page redesign')
+    seen.mcpList = 'playwright: npx @playwright/mcp@latest (stdio)\n'
+    await start($)
+    await checked($)
+    await spawnAs($, OPUS, GEMINI, 'Design the landing page hero section')
+    expect(lastSpawn(seen)?.prompt).toContain('--model claude-opus-5-5-high')
+    expect(seen.logs.some(l => l.includes('ui, strongest for visual and UI design'))).toBe(true)
+    seen.reply = 'opus | long | normal | whole repo audit'
+    await spawnAs($, OPUS, GEMINI, 'Read the whole repo and list every place the config is parsed')
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
+    const text = (await compose($, OPUS, ['Agent', 'Edit'])).sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    expect(text).toContain('Claude Opus 5.5 on the same Google plan')
+    expect(text).toContain('these MCP servers: playwright')
+    expect(text).toContain('fetch it yourself first')
+    expect(text).toContain('visual and UI design: Claude Opus 5.5')
+    expect(text).toContain('Critical work')
+  })
+
+  test('a failed Antigravity run teaches a lesson for that model; the same kind of task then goes elsewhere', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | ui | normal | screen redesign')
+    seen.agy = 'neon-less'
+    await start($)
+    await checked($)
+    const task = 'Redesign the onboarding screen layout with a hero card'
+    const first = await spawnAs($, OPUS, GEMINI, task)
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-hydrogen-high')
+    seen.agyStdout = SUCCESS
+    await agyRan($, first)
+    await endTurn($, first, 'Gemini changed onboarding.tsx but the build fails.\nHANDOFF: build fails after the layout change')
+    await spawnAs($, OPUS, GEMINI, 'Redesign the onboarding screen layout with a hero card and a footer')
+    // Hydrogen is out for this kind of task; Claude Opus on the Google plan is the strongest left.
+    expect(lastSpawn(seen)?.prompt).toContain('--model claude-opus-5-5-high')
+    const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(usage.text).toContain('Gemini 4 Hydrogen (Google plan)')
+    expect(usage.text).toContain('0% ok')
+    expect(usage.text).toContain('Gemini 4 Hydrogen failed at visual and UI design')
+  })
+
+  test('Claude helper runs go into the usage record too', async ($, on) => {
+    engine(on, OPUS)
+    await start($)
+    const agentId = await spawnAs($, OPUS, WORKER, 'Add a --verbose flag to cli.ts')
+    await endTurn($, agentId, 'Added the flag; tests pass.')
+    const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(usage.text).toContain('Claude Sonnet helper')
+    expect(usage.text).toContain('100% ok')
+    expect(usage.text).toContain('feature 1')
+  })
+})
+
+describe('importance and running out', () => {
+  const checked = ($: Engine) => $.command.run({ command: 'router', args: 'gemini check', ...BY_HAND })
+  const endTurn = ($: Engine, agentId: string, answer: string, reason: 'answer' | 'error' = 'answer') =>
+    $.turn.complete({ turnId: `o-${agentId}`, agentId, answer, durationMs: 500, isAborted: false, reason })
+  const agyRan = ($: Engine, agentId: string) =>
+    $.tool.call({ tool: 'Bash', command: 'agy -p ...', agentId } as Parameters<Engine['tool']['call']>[0])
+  const briefs = (seen: Seen) => Object.entries(seen.files).filter(([path]) => /\/brief-[^/]+\.md$/.test(path))
+  const HOUR = 3_600_000
+
+  test('critical work sent to a cheaper Claude helper goes to the strongest model instead', async ($, on) => {
+    const seen = engine(on, OPUS)
+    await start($)
+    await spawnAs($, OPUS, WORKER, 'Fix the refund amount in the Stripe payment webhook handler')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+    await spawnAs($, OPUS, WORKER, 'Add a --verbose flag to cli.ts')
+    expect(lastSpawn(seen)?.model).toBe(undefined)
+    // A quick fix is fully specified: never lifted.
+    await spawnAs($, OPUS, QUICK, 'Fix the typo in the payment page title')
+    expect(lastSpawn(seen)?.model).toBe(undefined)
+  })
+
+  test('the Google quota running out mid-run: no lesson, the changes stay, and the next spawn continues on Claude', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | long | normal | whole repo audit')
+    await start($)
+    await checked($)
+    const task = 'Read the whole repo and rename every config loader to loadConfig'
+    const first = await spawnAs($, OPUS, GEMINI, task)
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
+    seen.agyStdout =
+      '{"conversation_id":"conv-9","status":"ERROR","response":"RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon, resets in 3h. Renamed 4 of 9 loaders so far.","usage":{"input_tokens":1000,"output_tokens":100,"thinking_tokens":0,"cache_read_tokens":0}}'
+    await agyRan($, first)
+    expect(Object.keys(seen.files).some(path => path.endsWith('.result.json'))).toBe(true)
+    await endTurn($, first, "HANDOFF: the Google plan's quota ran out mid-run; Gemini's partial changes are kept in the working tree.")
+    expect(seen.logs.some(l => l.includes("quota for Gemini 4 Neon ran out mid-run"))).toBe(true)
+
+    await spawnAs($, OPUS, GEMINI, task)
+    const next = lastSpawn(seen)
+    expect(next?.subagentType).toBe(WORKER)
+    expect(next?.model).toBe('opus')
+    expect(next?.prompt.startsWith('Continue this task: Gemini')).toBe(true)
+    expect(next?.prompt).toContain('Renamed 4 of 9 loaders so far')
+    expect(next?.prompt).toContain(task)
+    expect(seen.logs.some(l => l.includes("runs on Claude Opus instead: the Google plan's quota is out for Gemini 4 Neon"))).toBe(true)
+    const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(usage.text).not.toContain('failed at')
+  })
+
+  test('a Google family out of quota before a run starts: the next model as strong takes it, then Claude', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | feature | normal | add a flag', {
+      exhausted: { google: { 'gemini-4-hydrogen': 10 * HOUR }, claude: {} },
+    })
+    await start($)
+    await checked($)
+    // Hydrogen is out: Neon (as strong or stronger) takes the routine task.
+    await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
+  })
+
+  test("Claude's usage limit: the helper's run is continued on the Google plan, and that tier's later work goes there too", async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | feature | normal | small feature')
+    await start($)
+    await checked($)
+    const task = 'Add pagination to the orders list endpoint in api/orders.ts'
+    const agentId = await spawnAs($, OPUS, WORKER, task)
+    await $.classic.StopFailure({ error: 'rate_limit', error_details: "You've hit your usage limit · resets in 2h", agent_id: agentId } as never)
+    await endTurn($, agentId, 'API Error: usage limit reached', 'error')
+    expect(seen.logs.some(l => l.includes('Claude Sonnet hit its usage limit'))).toBe(true)
+    const lessons = await $.command.run({ command: 'router', args: 'lessons', ...BY_HAND })
+    expect(lessons.text).not.toContain('pagination')
+
+    await spawnAs($, OPUS, WORKER, task)
+    const next = lastSpawn(seen)
+    expect(next?.subagentType).toBe(GEMINI)
+    expect(next?.prompt).toContain('--model gemini-4-hydrogen-high')
+    const brief = briefs(seen).map(([, text]) => text).find(text => text.includes(task))
+    expect(brief?.startsWith('Continue this task: a Claude Sonnet helper')).toBe(true)
+
+    // Later Sonnet work goes to the Google plan while the limit lasts; after the reset it is Claude's again.
+    await spawnAs($, OPUS, WORKER, 'Write tests for the date helpers in utils/date.ts')
+    expect(lastSpawn(seen)?.subagentType).toBe(GEMINI)
+    await clock.advance(3 * HOUR)
+    await spawnAs($, OPUS, WORKER, 'Write tests for the string helpers in utils/str.ts')
+    expect(lastSpawn(seen)?.subagentType).toBe(WORKER)
+  })
+
+  test("Claude running out while Gemini's checker runs: Gemini's finished work counts, and its result is kept", async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | feature | normal | small feature')
+    await start($)
+    await checked($)
+    const agentId = await spawnAs($, OPUS, GEMINI, 'Add a --quiet flag to cli.ts')
+    seen.agyStdout = '{"conversation_id":"c","status":"SUCCESS","response":"Added --quiet.","usage":{"input_tokens":1000,"output_tokens":100,"thinking_tokens":0,"cache_read_tokens":0}}'
+    await agyRan($, agentId)
+    await $.classic.StopFailure({ error: 'rate_limit', error_details: 'Claude usage limit reached', agent_id: agentId } as never)
+    await endTurn($, agentId, 'API Error: usage limit reached', 'error')
+    expect(seen.toasts.some(t => t.includes('Claude hit its usage limit before checking it'))).toBe(true)
+    const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(usage.text).toContain('Gemini 4 Hydrogen (Google plan)')
+    expect(usage.text).toContain('100% ok')
+  })
+
+  test('/router gemini connectors lists what agy has and adds the ones that need no account', async ($, on) => {
+    const seen = engine(on, OPUS)
+    await start($)
+    await checked($)
+    const list = await $.command.run({ command: 'router', args: 'gemini connectors', ...BY_HAND })
+    expect(list.text).toContain('MCP servers in agy: none')
+    expect(list.text).toContain('cannot be shared with agy')
+    expect(list.text).toContain('/router gemini connectors add context7')
+    expect(list.text).toContain('needs a GitHub personal access token')
+    const added = await $.command.run({ command: 'router', args: 'gemini connectors add context7', ...BY_HAND })
+    expect(seen.ran.some(argv => argv.join(' ') === '/home/test/.local/bin/agy mcp add context7 https://mcp.context7.com/mcp')).toBe(true)
+    expect(added.text).toContain('Added context7 to agy')
+    expect(added.text).toContain('MCP servers in agy: context7')
+    const github = await $.command.run({ command: 'router', args: 'gemini connectors add github', ...BY_HAND })
+    expect(github.text).toContain('add it yourself')
   })
 })

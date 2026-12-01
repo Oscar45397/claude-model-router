@@ -1,4 +1,7 @@
 import type { RouterTier } from '../types'
+import type { TaskKind } from './kinds'
+import { KIND_HELP, isKind, kindByRules } from './kinds'
+import { CRITICAL_HELP, isCriticalByRules } from './fallback'
 
 export const TIERS: readonly RouterTier[] = ['haiku', 'sonnet', 'opus', 'fable']
 
@@ -26,7 +29,8 @@ export const lower = (a: RouterTier, b: RouterTier): RouterTier => (rank(a) <= r
 export const clip = (text: string, max: number): string =>
   text.length <= max ? text : `${text.slice(0, max)}…`
 
-export type Verdict = { tier: RouterTier; reason: string }
+/** How hard a brief is, what kind of work it is, and why. */
+export type Verdict = { tier: RouterTier; reason: string; kind?: TaskKind; critical?: boolean }
 
 const TRIVIAL =
   /\b(typos?|spelling|misspel\w*|grammar|capitali[sz]\w*|whitespace|indent\w*|trailing (commas?|spaces?|whitespace)|semicolons?|rename|reword|reformat|bump (the )?version|(update|change) (the )?(year|date|copyright)|change (the )?(colou?r|text|label|title|string|wording|font size|placeholder)|remove (the )?(unused|console\.log|print statements?)|add (a )?comment)\b/i
@@ -43,10 +47,12 @@ const MEDIUM =
  */
 export function classifyByRules(text: string): Verdict | null {
   const size = text.length
-  if (size > 3000) return { tier: 'opus', reason: 'long, detailed task' }
-  if (HARD.test(text)) return { tier: 'opus', reason: 'hard kind of task' }
-  if (TRIVIAL.test(text) && size < 600) return { tier: 'haiku', reason: 'small mechanical edit' }
-  if (MEDIUM.test(text) && size < 1500) return { tier: 'sonnet', reason: 'routine task' }
+  const kind = kindByRules(text)
+  const critical = isCriticalByRules(text)
+  if (size > 3000) return { tier: 'opus', reason: 'long, detailed task', kind, critical }
+  if (HARD.test(text)) return { tier: 'opus', reason: 'hard kind of task', kind, critical }
+  if (TRIVIAL.test(text) && size < 600) return { tier: 'haiku', reason: 'small mechanical edit', kind: 'mechanical', critical }
+  if (MEDIUM.test(text) && size < 1500) return { tier: 'sonnet', reason: 'routine task', kind, critical }
 
   return null
 }
@@ -62,7 +68,12 @@ fable: the hardest long-horizon work.
 When unsure between two tiers, pick the higher one.
 Past lessons, when given, are similar tasks a cheaper model failed at before: for the same kind of task, pick at least the tier a lesson names.
 
-Reply with exactly one line: <tier> | <reason in at most six words>`
+Also name the kind of work, the one that fits best.
+${KIND_HELP}
+
+${CRITICAL_HELP}
+
+Reply with exactly one line: <tier> | <kind> | <importance> | <reason in at most six words>`
 
 export type Hint = { text: string; minTier: RouterTier; why: string }
 
@@ -84,9 +95,23 @@ export function parseVerdict(reply: string): Verdict | null {
   if (!match?.[1]) return null
   const reason = (match[2] ?? '').split('\n')[0]?.trim().replace(/[.]+$/, '') ?? ''
 
+  // `<tier> | <kind> | <importance> | <reason>`; an older reply without a kind or importance still parses.
+  let rest = reason
+  const take = (accept: (word: string) => boolean): string | undefined => {
+    const m = /^([a-z]+)\s*(?:[|:\-–—]\s*(.*))?$/i.exec(rest)
+    const word = m?.[1]?.toLowerCase()
+    if (!word || !accept(word)) return undefined
+    rest = (m?.[2] ?? '').trim()
+    return word
+  }
+  const named = take(isKind)
+  const kind = isKind(named) ? named : undefined
+  const importance = take(w => w === 'critical' || w === 'normal')
   return {
     tier: match[1].toLowerCase() as RouterTier,
-    reason: clip(reason === '' ? 'classifier pick' : reason, 60),
+    reason: clip(rest === '' ? 'classifier pick' : rest, 60),
+    ...(kind ? { kind } : {}),
+    ...(importance ? { critical: importance === 'critical' } : {}),
   }
 }
 

@@ -61,7 +61,7 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 
 `model-router:gemini` hands a task to Gemini through the Antigravity CLI (`agy -p`), so it runs on your Google AI plan and spends none of your Claude usage. A Haiku helper runs the command, checks the result (`git diff`, the check the brief names) and reports back like the other helpers. It never edits files itself, and the brief goes to Gemini from a file, so Haiku never retypes it.
 
-- **Which Gemini model**: Haiku judges how hard the task is, as it does for general-purpose subagents. Routine work goes to Gemini 4 Hydrogen, hard work to Gemini 4 Neon at high, and the hardest to Neon at xhigh. Only models your account lists in `agy models` are used, so a plan without Neon gets Hydrogen. The ranking, with prices, benchmarks and sources, is in [docs/gemini-models.md](docs/gemini-models.md).
+- **Which model**: Haiku judges how hard the task is and what kind of work it is, and the strengths sheet picks the model (see *Routing by strength* below). By difficulty alone, routine work goes to Gemini 4 Hydrogen, hard work to Gemini 4 Neon at high, and the hardest to Neon at xhigh. Only models your account lists in `agy models` are used, so a plan without Neon gets Hydrogen. The ranking, with prices, benchmarks and sources, is in [docs/gemini-models.md](docs/gemini-models.md).
 - **When the lead uses it**: for self-contained tasks with everything in the brief. Tiny edits stay with Haiku, and work that needs the session's connectors, browser or conversation stays with Claude.
 - **First run**: each session checks for `agy` in the background. If it is not installed, the band above the prompt says so with **Install**, which runs Google's official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, or the PowerShell one on Windows), plus **Not now** and **Turn off Gemini**. If `agy` is installed but lists no Gemini models, the band asks you to run `agy` once in a terminal to sign in, with **Check again**. The last result is remembered, so the next session offers Gemini from its first prompt.
 - **Savings**: each run's tokens, from agy's JSON output, are priced at the Claude tier the task was judged as and shown as Claude usage not spent (`/router gemini`). The band counts Gemini runs.
@@ -69,6 +69,27 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 - **In the claude-overlay panel**: with [claude-overlay](https://github.com/Oscar45397/claude-overlay) installed (its `~/.claude/overlay` folder is there), each Gemini run shows under its session like any other subagent, in its Haiku helper's row: labelled with the Gemini model, with Gemini's latest step (`write_file src/queue.ts`) under the name, its tokens, and done, failed or stopped at the end. agy streams its events (`--output-format stream-json`) through a small local filter, `scripts/agy_stream.py`, which keeps the run's file `~/.claude/overlay/agents/gemini-<run>.json` up to date (the overlay's add-on Contract 4) and still prints the one result line the helper reads. The filter needs a `python3` (on a Mac, Apple's only when the command line tools are installed, so no install dialog pops up); without one, and on Windows, the run shows without live steps. Nothing is written without the overlay folder.
 - **Gemini card**: the overlay also gets a **Gemini** card (`~/.claude/overlay/addons/gemini.json`): runs, tokens and Claude usage not spent today, this session and over the last 30 days, added up from one small file per session in `~/.claude/model-router/gemini/usage/`. These are counted on this computer. They are **not** your Google plan's quota: agy fetches that from Google when it needs it and keeps no copy on disk, and has no command that prints it, so the card does not show a percentage.
 - **No tokens**: the run files, the filter and the card are local files only: no model calls, no network.
+
+### Routing by strength
+
+The Antigravity helper does not pick its model by difficulty alone. Haiku names three things for every brief, in the same one-line call: how hard it is, what **kind** of work it is (`ui`, `structured`, `refactor`, `debug`, `feature`, `script`, `docs`, `research`, `long`, `mechanical`), and whether it is **critical**. The **strengths sheet** in `hooks/routes.ts` then says which model does that kind of work best at that level, from published evidence ([docs/strengths.md](docs/strengths.md)). Kinds with no row of their own follow difficulty, as before: Hydrogen for routine work, Neon for hard work. Claude Opus and Sonnet 5.5 as Antigravity serves them (Google AI Pro and Ultra plans) are candidates too, so a kind where Claude is the stronger model still runs on your Google plan instead of your Claude usage. The lead sees a short version of the sheet in its instructions, so it knows which helper fits a task before it writes the brief.
+
+Per the evidence: hard UI work, refactors, debugging and docs go to Claude Opus 5.5 served by Antigravity; reading very large codebases and research go to Neon (then Carbon); routine features, tests, scripts and structured files show no clear winner, so they stay on the cheap default.
+
+**Critical work.** A brief about security, authentication, payments or money, production data or deploys, data loss, privacy, or legal or medical matters is critical (Haiku decides; keywords when it cannot be asked). Critical work is never balanced onto a cheaper model: on the Antigravity side it starts at the hard-work level of its kind's row, and a critical brief sent to the Sonnet worker or a general-purpose subagent goes to the lead's model instead. Quick fixes are fully specified and are not lifted.
+
+**When a plan runs out.** The router keeps track of what ran out and until when, from the error's own wording ("resets in 2h"), or an hour when it does not say, in a record shared by all sessions:
+
+- *Google quota, before a run*: a model family that is out is skipped for one about as strong (Hydrogen out: Neon takes it). When nothing as strong is left, the task runs as a Claude helper on the same level instead.
+- *Google quota, mid-run*: agy's changes stay in the working tree and its result is kept next to its brief (`~/.claude/model-router/gemini/brief-*.result.json`). The helper hands back; sending the same task again starts the next model with a note to continue from those changes, with Gemini's own progress report. No lesson is learned against the model.
+- *Claude usage limit*: a limit on a helper's tier (some plans limit Opus and Sonnet separately) marks that tier out. The cut-off run teaches no lesson; sent again, it goes to the Antigravity helper with the same note to continue, and further work for that tier goes there until the reset.
+- *Claude running out while Gemini works*: Gemini's run is not affected. If its Haiku checker is cut off after Gemini finished, the run counts as Gemini's success, the changes stay, and a toast says where agy's result is.
+
+**Lessons per model.** When an Antigravity run fails (a hand-back, a failed check, no result) or the lead sends the same task again soon after, the router remembers that *this model* failed at *this kind* of task, for briefs like this one. The next similar brief of that kind skips that model for one about as strong, never a clearly weaker one: Neon failing at a UI task moves to Carbon or Opus, not down to Hydrogen. Three clean runs of a similar task on that model drop the lesson again, and a lesson seen only once expires after 30 days. The tier lessons for Claude helpers work as before.
+
+**Usage record and nudge.** Every finished helper run, Claude or Antigravity, goes into a record kept across sessions for 30 days: which model ran it, what kind of work it was, whether it went well, and its tokens. `/router usage` shows it per model, with the split between the Google plan and Claude over the last 7 and 30 days. When the Google plan took under 30% of at least 6 helper runs in the last week, the lead is told to lean on the Antigravity helper for tasks that could go either way. Nothing pulls the other way, and the record does not know your remaining quota on either plan: neither plan exposes it locally.
+
+**Connectors.** agy has its own web search, shell and file tools, but none of the session's connectors: Gmail, Drive, Calendar and the other claude.ai connectors are signed in through Anthropic and cannot be handed to another program. The lead is told to fetch what a task needs from a connector first and put it in the brief. MCP servers you add to agy (`agy mcp add`, or `/router gemini connectors`) are listed to the lead, so it knows what the helper can reach by itself.
 
 ### Stuck, not busy
 
@@ -210,6 +231,7 @@ With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop 
 | `/router status` | Settings and the long status for this session |
 | `/router sessions` | Every session with helpers, newest first |
 | `/router moves` | Each move to a stronger model, with the rule and the facts |
+| `/router usage` | Helper runs per model and kind of work over 7 and 30 days, the Google/Claude split, and what was learned per model |
 | `/router-ask <question>` | Haiku explains the moves up from those facts (also `/router ask <question>`) |
 | `/router on` / `off` | Turn helpers and delegation on or off |
 | `/router advisor on` / `off` | Let a stuck or unsure model ask a stronger one and keep its task (on by default) |
@@ -220,6 +242,7 @@ With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop 
 | `/router gemini` | Gemini helper status: where `agy` is, which models, runs this session |
 | `/router gemini on` / `off` | Offer the Gemini helper or not (on by default) |
 | `/router gemini check` / `install` | Look for `agy` again, or run Google's installer |
+| `/router gemini connectors` | MCP servers agy has, and recommended ones (`/router gemini connectors add context7` or `playwright`; GitHub and Google Workspace need a token or OAuth client and show how) |
 | `/router lessons` | List what it learned |
 | `/router forget` | Clear the lessons |
 | `/router reset` | Reset this session's stats |
@@ -235,6 +258,10 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
+- `hooks/routes.ts`: the strengths sheet, picking a model by kind of task, lessons per model, the usage record and the nudge
+- `hooks/kinds.ts`: the kinds of work and the keyword fallback for naming one
+- `hooks/fallback.ts`: what ran out and until when, continuing a cut-off run, and what counts as critical
+- `docs/strengths.md`: the evidence behind the strengths sheet
 - `hooks/gemini.ts`: the Gemini models and how they are picked, the `agy` command, the installer, parsing agy's output
 - `hooks/gemini-overlay.ts`: Gemini runs as claude-overlay agent files, the per-session totals and the Gemini card
 - `scripts/agy_stream.py`: the live filter between agy's event stream and the overlay (`python3 tests/test_agy_stream.py`)
