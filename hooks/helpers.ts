@@ -2,6 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import type { EffortLevel, EffortPreset, HelperRole, RouterTier } from '../types'
 import { LABEL, rank } from './classify'
+import { GEMINI, GEMINI_PROMPT } from './gemini'
 import { FAMILY, timesCheaper } from './pricing'
 
 export type HelperSpec = Parameters<EngineInterface['agent']['register']>[0]
@@ -84,6 +85,20 @@ How to work:
 Reply with what you found, what you changed (files), how you verified it, and any decision the lead or the user still has to make. Keep it as short as the lead needs to act on it.
 If the brief lacks something you need, make your last line: HANDOFF: <what is missing>`
 
+/** The Gemini helper: a Haiku that hands the task to `agy -p` and checks what came back, never doing it itself. */
+export function geminiSpec(isBackground: boolean): HelperSpec {
+  return {
+    name: GEMINI,
+    description:
+      "Gemini helper through Google's Antigravity CLI: runs on the user's Google AI plan, so it spends no Claude usage. Give it one self-contained task with everything it needs in the brief; the router picks the Gemini model by how hard it is.",
+    prompt: GEMINI_PROMPT,
+    model: 'haiku',
+    effort: 'low',
+    disallowedTools: ['Agent', 'Task', 'Edit', 'Write', 'NotebookEdit'],
+    ...(isBackground ? ({ background: true } as const) : {}),
+  }
+}
+
 export function helperSpecs(isBackground: boolean): HelperSpec[] {
   const background = isBackground ? ({ background: true } as const) : {}
   const noNesting = ['Agent', 'Task']
@@ -137,6 +152,7 @@ export function delegationSection(
   isBackground: boolean,
   upTo: RouterTier | null = null,
   canDelegate = true,
+  geminiLine: string | null = null,
 ): string | null {
   const cheap: string[] = []
   if (!canDelegate) {
@@ -151,6 +167,7 @@ export function delegationSection(
       `- ${WORKER_TYPE} (Sonnet, about ${timesCheaper(lead, 'sonnet')}x cheaper than you): one routine, well-scoped task. A small feature, a bug with a known cause, tests for existing code, edits across a few files.`,
     )
   }
+  if (canDelegate && geminiLine) cheap.push(geminiLine)
   const hasExpert = canDelegate && upTo !== null && rank(upTo) > rank(lead)
   const canAskStronger = rank(lead) < rank('fable')
   if (cheap.length === 0 && !hasExpert && !canAskStronger) return null

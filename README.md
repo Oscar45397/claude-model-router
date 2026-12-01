@@ -10,6 +10,8 @@ The lead's prompt cache stays warm, and each helper starts with a small, fresh c
 
 It works alongside [script-smith](https://github.com/Oscar45397/claude-script-smith), which keeps repetitive work off any model by having Claude write reusable scripts.
 
+If you have Google's [Antigravity CLI](https://antigravity.google/docs/cli/install) (`agy`), a **Gemini** helper takes self-contained tasks on your Google AI plan instead of your Claude usage. It is on by default and offered only when `agy` is installed; `/router gemini off` turns it off.
+
 Optionally (`/router up opus` or `/router up fable`), a cheaper lead such as Sonnet can hand its hardest part to a stronger **expert** helper, but only with a concrete reason that a reviewer checks.
 
 ## Install
@@ -54,6 +56,16 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
   - gets the same brief again from the lead after it finished, or a brief saying its work was wrong ("redo", "still failing", "the helper missed…"). A follow-up that only touches the same files does not count, and neither does the same edit to a different file.
 
   Each struggle becomes a lesson, and similar tasks later start on the next tier up.
+
+### Gemini helper (optional)
+
+`model-router:gemini` hands a task to Gemini through the Antigravity CLI (`agy -p`), so it runs on your Google AI plan and spends none of your Claude usage. A Haiku helper runs the command, checks the result (`git diff`, the check the brief names) and reports back like the other helpers. It never edits files itself, and the brief goes to Gemini from a file, so Haiku never retypes it.
+
+- **Which Gemini model**: Haiku judges how hard the task is, as it does for general-purpose subagents. Routine work goes to Gemini 4 Hydrogen, hard work to Gemini 4 Neon at high, and the hardest to Neon at xhigh. Only models your account lists in `agy models` are used, so a plan without Neon gets Hydrogen. The ranking, with prices, benchmarks and sources, is in [docs/gemini-models.md](docs/gemini-models.md).
+- **When the lead uses it**: for self-contained tasks with everything in the brief. Tiny edits stay with Haiku, and work that needs the session's connectors, browser or conversation stays with Claude.
+- **First run**: each session checks for `agy` in the background. If it is not installed, the band above the prompt says so with **Install**, which runs Google's official installer (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, or the PowerShell one on Windows), plus **Not now** and **Turn off Gemini**. If `agy` is installed but lists no Gemini models, the band asks you to run `agy` once in a terminal to sign in, with **Check again**. The last result is remembered, so the next session offers Gemini from its first prompt.
+- **Savings**: each run's tokens, from agy's JSON output, are priced at the Claude tier the task was judged as and shown as Claude usage not spent (`/router gemini`). The band counts Gemini runs.
+- **Default on**: `/router gemini off` hides it from the lead, and `/router gemini on` brings it back.
 
 ### Stuck, not busy
 
@@ -166,6 +178,9 @@ That shows whether a move up was needed, or whether the task only took a lot of 
 | `/router effort lean` / `balanced` / `thorough` | How hard helpers think on each tier |
 | `/router general on` / `off` | Route general-purpose subagents, or leave them alone |
 | `/router ai` / `rules` | Haiku sorts general-purpose tasks and reviews expert requests, or keyword rules do |
+| `/router gemini` | Gemini helper status: where `agy` is, which models, runs this session |
+| `/router gemini on` / `off` | Offer the Gemini helper or not (on by default) |
+| `/router gemini check` / `install` | Look for `agy` again, or run Google's installer |
 | `/router lessons` | List what it learned |
 | `/router forget` | Clear the lessons |
 | `/router reset` | Reset this session's stats |
@@ -181,6 +196,8 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
 - `hooks/classify.ts`: tiers, the Haiku classifier and the expert reviewer
 - `hooks/pricing.ts`: list prices and cost estimates
+- `hooks/gemini.ts`: the Gemini models and how they are picked, the `agy` command, the installer, parsing agy's output
+- `docs/gemini-models.md`: the Gemini models ranked by price and benchmarks, with sources
 - `hooks/report.ts`: the `/router` summary, the sessions list and the per-session files
 - `hooks/explain.ts`: what `/router-ask` hands Haiku, and the moves it reads
 - `tests/router.test.tsx`: run with `claude plugin test .`

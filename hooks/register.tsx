@@ -1,8 +1,9 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { AgentSpawnInput, AgentSpawnResult, EngineInterface, Register } from 'claude-code'
 
 import type {
   EffortPreset,
+  GeminiState,
   HelperOutcome,
   HelperRole,
   RouterAnswer,
@@ -32,6 +33,21 @@ import {
 } from './classify'
 import type { Hint, Judgement, Verdict } from './classify'
 import {
+  FIND_AGY,
+  GEMINI_TYPE,
+  INSTALL_COMMAND,
+  NO_GEMINI,
+  agyCommand,
+  geminiLine,
+  geminiStatusText,
+  installArgv,
+  labelOf,
+  parseAgyRun,
+  parseModels,
+  pickGeminiModel,
+  wrapBrief,
+} from './gemini'
+import {
   EXPERT_TYPE,
   HANDOFF,
   QUICK_FIX_TYPE,
@@ -39,6 +55,7 @@ import {
   WORKER_TYPE,
   delegationSection,
   effortFor,
+  geminiSpec,
   helperSpecs,
   roleOf,
   timesDearer,
@@ -100,6 +117,7 @@ const DEFAULT_SETTINGS: RouterSettings = {
   classifier: 'ai',
   upTo: null,
   effort: 'balanced',
+  gemini: true,
 }
 const EMPTY_STATS: RouterStats = {
   sent: 0,
@@ -116,7 +134,7 @@ const EMPTY_STATS: RouterStats = {
 // Change a tag when that value's fields change: an earlier version's value
 // outlives a reload, and the tag makes the new code read it as the initial.
 const settingsAtom = atom({ plugin: 'model-router', key: 'settings' } as const, DEFAULT_SETTINGS, {
-  shape: 'settings-3',
+  shape: 'settings-4',
 })
 const lastAtom = atom({ plugin: 'model-router', key: 'last' } as const, null, { shape: 'last-3' })
 const statsAtom = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, {
@@ -131,9 +149,12 @@ const NO_MOVES: RouterMove[] = []
 const movesAtom = atom({ plugin: 'model-router', key: 'moves' } as const, NO_MOVES, { shape: 'moves-1' })
 const NO_ANSWER: RouterAnswer | null = null
 const answerAtom = atom({ plugin: 'model-router', key: 'answer' } as const, NO_ANSWER, { shape: 'answer-1' })
+const geminiAtom = atom({ plugin: 'model-router', key: 'gemini' } as const, NO_GEMINI, { shape: 'gemini-1' })
 
 const SETTINGS_KEY = 'settings'
 const LESSONS_KEY = 'lessons'
+/** The Antigravity CLI as last found, so a new session offers Gemini from its first prompt. */
+const GEMINI_KEY = 'gemini'
 
 /** Expert runs the lead may start in one turn. */
 const MAX_EXPERTS_PER_TURN = 2
@@ -220,6 +241,10 @@ type Memory = {
   lastSave: number
   /** Where session files go; undefined until looked up, null when there is no home folder. */
   dir: string | null | undefined
+  /** Gemini helpers running or run: the Claude tier each stood in for. */
+  geminiRuns: Map<string, RouterTier>
+  /** A check or install of the Antigravity CLI in progress. */
+  geminiBusy: Promise<void> | null
 }
 
 const keyOf = (task: string): string => task.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200)
@@ -238,6 +263,7 @@ function readSettings(value: unknown): RouterSettings | null {
     classifier: v.classifier === 'rules' ? 'rules' : 'ai',
     upTo: v.upTo === 'opus' || v.upTo === 'fable' ? v.upTo : null,
     effort,
+    gemini: typeof v.gemini === 'boolean' ? v.gemini : DEFAULT_SETTINGS.gemini,
   }
 }
 
@@ -301,6 +327,7 @@ async function ensureHelpers($: EngineInterface, memory: Memory): Promise<void> 
     const limits = await $.agent.limits()
     memory.isBackground = limits.isBackgroundEnabled
     for (const spec of helperSpecs(memory.isBackground)) await $.agent.register(spec)
+    await $.agent.register(geminiSpec(memory.isBackground))
     memory.hasHelpers = true
   } catch (error) {
     $.ui.log(`model-router: helpers not registered yet (${String(error)})`, { to: 'debug' })
@@ -408,8 +435,9 @@ function tierCounts(stats: RouterStats, joiner: string): string {
     .join(joiner)
 }
 
-function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | null, running: number): string {
-  const parts = [`Helpers: ${tierCounts(stats, ' · ')}`]
+function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | null, running: number, geminiRuns = 0): string {
+  const counts = [tierCounts(stats, ' · '), geminiRuns > 0 ? `Gemini ${geminiRuns}` : ''].filter(Boolean).join(' · ')
+  const parts = [`Helpers: ${counts}`]
   if (running > 0) parts.push(`${running} running`)
   if (stats.reused > 0) parts.push(`${stats.reused} reused`)
   parts.push(`est. saved ${formatUsd(stats.savedUsd)}`)
@@ -431,7 +459,8 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
     `The lead (your session's model) hands small work to ${QUICK_FIX_TYPE} (Haiku) and routine work to ${WORKER_TYPE} (Sonnet)${
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
-    'Commands: /router (the summary) · status · sessions · moves · on · off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · lessons · forget · reset · /router-ask <question>',
+    `Gemini helper (${GEMINI_TYPE}, Antigravity CLI): ${settings.gemini ? 'on' : 'off'} · /router gemini for details`,
+    'Commands: /router (the summary) · status · sessions · moves · on · off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · lessons · forget · reset · /router-ask <question>',
   ].join('\n')
 }
 
@@ -664,6 +693,8 @@ export const register: Register = on => {
     record: null,
     lastSave: 0,
     dir: undefined,
+    geminiRuns: new Map(),
+    geminiBusy: null,
   }
 
   on('session.start', async ($, e, next) => {
@@ -674,7 +705,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'router',
       description: 'Helper subagents: a short summary of this and past sessions, plus settings, lessons and moves up',
-      argumentHint: 'status | sessions | moves | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | lessons | forget',
+      argumentHint: 'status | sessions | moves | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | gemini on|off|check|install | lessons | forget',
     })
     await $.command.register({
       name: 'router-ask',
@@ -685,6 +716,13 @@ export const register: Register = on => {
     // A reload starts the module's own record of helpers over, so none counts as running.
     await update($, runningAtom, () => 0)
     await ensureHelpers($, memory)
+    // What the last check found stands until this session's own check, in the background, is in.
+    const known = await $.store.get(GEMINI_KEY)
+    const g = await read($, geminiAtom)
+    if (g.status === 'unknown' && isKnownGemini(known)) {
+      await setGemini($, s => ({ ...s, status: 'ready', path: known.path, models: known.models }))
+    }
+    if ((await read($, settingsAtom)).gemini && g.status !== 'installing') void checkGemini($, memory)
 
     return next(e)
   })
@@ -733,13 +771,19 @@ export const register: Register = on => {
     if (!settings.enabled || !lead || e.traits.includes('teammate')) return composed
 
     const canDelegate = e.tools.some(t => t === 'Agent' || t === 'Task')
-    const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate)
+    const gemini = settings.gemini ? geminiLine(await read($, geminiAtom)) : null
+    const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate, gemini)
     if (!text) return composed
     return { sections: [...composed.sections, { id: 'model-router:delegation', text, scope: 'session' }] }
   })
 
   // Off means the lead does not see the helpers; the expert shows only when it is above the lead.
   on('agent.offer', async ($, e, next) => {
+    if (e.agent === GEMINI_TYPE) {
+      const settings = await read($, settingsAtom)
+      const isReady = (await read($, geminiAtom)).status === 'ready'
+      return settings.enabled && settings.gemini && isReady ? next(e) : { isOffered: false }
+    }
     const role = roleOf(e.agent)
     if (!role) return next(e)
     const settings = await read($, settingsAtom)
@@ -766,6 +810,7 @@ export const register: Register = on => {
     }
 
     const settings = await read($, settingsAtom)
+    if (e.subagentType === GEMINI_TYPE) return spawnGemini($, memory, e, next)
     const isFromLead = e.parentAgentId === undefined && !e.fork && e.isTeammate !== true
     if (!settings.enabled || !isFromLead || e.workflow) return next(e)
 
@@ -1041,6 +1086,8 @@ export const register: Register = on => {
     } else {
       const d = memory.dispatches.get(e.agentId)
       if (d && action) noteAction(d.actions, action)
+      const stoodFor = memory.geminiRuns.get(e.agentId)
+      if (stoodFor && e.tool === 'Bash' && ran.deny === undefined) await noteGeminiRun($, stoodFor, ran.result)
     }
     return ran
   }).catch(($, e, next) => next(e))
@@ -1101,6 +1148,9 @@ export const register: Register = on => {
       return { text: sessionsText(await allSessions($, memory, id), id, await $.clock.now()), isTextDisplayOnly: true }
     }
     if (arg === 'moves') return { text: await movesList($, memory), isTextDisplayOnly: true }
+    if (arg === 'gemini' || arg.startsWith('gemini ')) {
+      return { text: await geminiCommand($, memory, arg.slice('gemini'.length).trim()), isTextDisplayOnly: true }
+    }
     let note = ''
     switch (arg) {
       case 'on':
@@ -1169,9 +1219,43 @@ export const register: Register = on => {
     const settings = await read($, settingsAtom)
     const stats = await read($, statsAtom)
     const shown = await read($, suggestionAtom)
-    if (settings.enabled && stats.sent === 0 && shown === null) return next(e)
+    const gemini = await read($, geminiAtom)
+    const needsSetup =
+      settings.enabled &&
+      settings.gemini &&
+      !gemini.isDismissed &&
+      (gemini.status === 'missing' || gemini.status === 'installing' || gemini.status === 'failed' || gemini.status === 'signed-out')
+    if (settings.enabled && stats.sent === 0 && gemini.runs === 0 && shown === null && !needsSetup) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
+
+    if (needsSetup && shown === null) {
+      const text =
+        gemini.status === 'installing'
+          ? 'Installing the Antigravity CLI for Gemini helpers…'
+          : gemini.status === 'failed'
+            ? `Antigravity CLI install failed: ${clip(gemini.error ?? 'unknown error', 80)}`
+            : gemini.status === 'signed-out'
+              ? 'Antigravity CLI is installed but lists no Gemini models: run `agy` once in a terminal to sign in.'
+              : 'Gemini helpers need the Antigravity CLI (agy), which is not installed.'
+      return (
+        <Box>
+          <Text dimColor>{text} </Text>
+          {(gemini.status === 'missing' || gemini.status === 'failed') && (
+            <Button key="router-gemini-install" variant="primary" label="Install" onPress={() => installGemini($, memory)} />
+          )}
+          {gemini.status === 'signed-out' && (
+            <Button key="router-gemini-check" variant="primary" label="Check again" onPress={() => checkGemini($, memory)} />
+          )}
+          {gemini.status !== 'installing' && (
+            <Button key="router-gemini-later" label="Not now" onPress={() => setGemini($, g => ({ ...g, isDismissed: true }))} />
+          )}
+          {gemini.status !== 'installing' && (
+            <Button key="router-gemini-off" label="Turn off Gemini" onPress={() => changeSettings($, s => ({ ...s, gemini: false }))} />
+          )}
+        </Box>
+      )
+    }
 
     if (!settings.enabled) {
       return (
@@ -1216,7 +1300,7 @@ export const register: Register = on => {
 
     return (
       <Box>
-        <Text dimColor>{bandText(stats, lessonCount, last, running)} </Text>
+        <Text dimColor>{bandText(stats, lessonCount, last, running, gemini.runs)} </Text>
         <Button
           key="router-off"
           label="Off"
@@ -1351,4 +1435,158 @@ function noteFile(memory: Memory, e: { tool: string; agentId?: string }, isDone:
   for (const d of memory.dispatches.values()) {
     if (d.agentId !== e.agentId && hasPath(d.loaded, touch.path)) d.changed.add(touch.path)
   }
+}
+
+// ---------------------------------------------------------------- Gemini (Antigravity CLI)
+
+function isKnownGemini(v: unknown): v is { path: string; models: string[] } {
+  if (typeof v !== 'object' || v === null) return false
+  const o = v as Record<string, unknown>
+  return typeof o.path === 'string' && Array.isArray(o.models) && o.models.every(m => typeof m === 'string') && o.models.length > 0
+}
+
+async function setGemini($: EngineInterface, change: (g: GeminiState) => GeminiState): Promise<void> {
+  await update($, geminiAtom, change)
+}
+
+/** Looks for `agy` and the Gemini models this account lists. One check at a time. */
+function checkGemini($: EngineInterface, memory: Memory): Promise<void> {
+  if (memory.geminiBusy) return memory.geminiBusy
+  const run = (async () => {
+    try {
+      await setGemini($, g => ({ ...g, status: g.status === 'unknown' ? 'checking' : g.status }))
+      const found = await $.process.run(FIND_AGY, { timeoutMs: 15_000 })
+      const path = found.stdout.trim().split('\n').pop()?.trim() ?? ''
+      if (found.exitCode !== 0 || path === '') {
+        await setGemini($, g => ({ ...g, status: 'missing', path: null, models: [], error: null }))
+        await $.store.set(GEMINI_KEY, null)
+        return
+      }
+      const listed = await $.process.run([path, 'models'], { timeoutMs: 60_000 })
+      const models = parseModels(listed.stdout)
+      const error = listed.exitCode === 0 ? null : (listed.stderr || listed.stdout).trim().slice(-300) || null
+      await setGemini($, g => ({
+        ...g,
+        status: models.length > 0 ? 'ready' : 'signed-out',
+        path,
+        models,
+        error,
+      }))
+      await $.store.set(GEMINI_KEY, models.length > 0 ? { path, models } : null)
+      if (models.length > 0) $.ui.log(`model-router: Gemini helper ready (${models.length} Gemini models via ${path})`, { to: 'debug' })
+    } catch (error) {
+      // The module may be unloading: then nothing is left to tell.
+      await setGemini($, g => ({ ...g, status: g.path ? 'signed-out' : 'missing', error: String(error).slice(0, 300) })).catch(
+        () => undefined,
+      )
+    }
+  })()
+  memory.geminiBusy = run.finally(() => {
+    memory.geminiBusy = null
+  })
+  return memory.geminiBusy
+}
+
+/** Runs Google's official installer, then checks again. Started only by the person: the Install button or /router gemini install. */
+async function installGemini($: EngineInterface, memory: Memory): Promise<string> {
+  if (memory.geminiBusy) await memory.geminiBusy
+  const argv = installArgv((await $.session.machine()).sysname)
+  if (!argv) return `No installer for this system. See https://antigravity.google/docs/cli/install`
+  await setGemini($, g => ({ ...g, status: 'installing', error: null, isDismissed: false }))
+  $.ui.toast('Installing the Antigravity CLI…')
+  try {
+    const ran = await $.process.run(argv, { timeoutMs: 300_000 })
+    if (ran.exitCode !== 0) {
+      const error = (ran.stderr || ran.stdout).trim().slice(-300) || `installer exited with ${ran.exitCode}`
+      await setGemini($, g => ({ ...g, status: 'failed', error }))
+      return `Install failed: ${error}\nInstall by hand: ${INSTALL_COMMAND}`
+    }
+  } catch (error) {
+    await setGemini($, g => ({ ...g, status: 'failed', error: String(error).slice(0, 300) }))
+    return `Install failed: ${String(error)}\nInstall by hand: ${INSTALL_COMMAND}`
+  }
+  await checkGemini($, memory)
+  const g = await read($, geminiAtom)
+  const done =
+    g.status === 'ready'
+      ? `Antigravity CLI installed: Gemini helpers are ready (${g.models.map(labelOf).join(', ')}).`
+      : 'Antigravity CLI installed. Run `agy` once in a terminal to sign in with your Google account, then /router gemini check.'
+  $.ui.toast(done)
+  return done
+}
+
+/** The Gemini helper's spawn: off or not set up refuses; otherwise pick the model, write the brief to a file, and run it on Haiku. */
+async function spawnGemini(
+  $: EngineInterface,
+  memory: Memory,
+  e: AgentSpawnInput,
+  next: (e: AgentSpawnInput) => Promise<AgentSpawnResult>,
+): Promise<AgentSpawnResult> {
+  const settings = await read($, settingsAtom)
+  const g = await read($, geminiAtom)
+  const refuse = (deny: string): AgentSpawnResult => ({ deny })
+  if (!settings.enabled || !settings.gemini) {
+    return refuse('The Gemini helper is off (/router gemini on turns it on). Use a Claude helper or do it yourself.')
+  }
+  if (g.status !== 'ready' || !g.path) {
+    return refuse(`The Gemini helper is not set up: ${geminiStatusText(g, true).split('\n')[1] ?? 'not checked yet'} Use a Claude helper meanwhile.`)
+  }
+
+  // How hard the task is picks the Gemini model, as it picks a Claude tier.
+  const verdict = await classify($, e.prompt, [])
+  const tier: RouterTier = verdict?.tier ?? 'sonnet'
+  const model = pickGeminiModel(tier, g.models)
+  if (!model) return refuse('No Gemini model is available on this account. Use a Claude helper.')
+
+  const home = await $.env.get('HOME')
+  const dir = `${(await $.env.get('CLAUDE_CONFIG_DIR')) || `${home}/.claude`}/model-router/gemini`
+  const briefPath = `${dir}/brief-${(await $.clock.now()).toString(36)}-${Math.random().toString(36).slice(2, 8)}.md`
+  await $.fs.write(briefPath, e.prompt)
+
+  const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath), model, e.prompt) })
+  if (result.deny !== undefined || result.agentId === undefined) return result
+  memory.geminiRuns.set(result.agentId, tier)
+  await setGemini($, s => ({ ...s, runs: s.runs + 1 }))
+  await noteLast($, e.description, tier, 'sent', `Gemini: ${labelOf(model)}`)
+  $.ui.log(`↘ ${labelOf(model)} (Antigravity CLI) on "${clip(e.description, 50)}": ${verdict?.reason ?? 'sent by the lead'}`)
+  return result
+}
+
+/** A Gemini run's tokens, priced at the Claude tier it stood in for: Claude usage not spent. */
+async function noteGeminiRun($: EngineInterface, tier: RouterTier, result: unknown): Promise<void> {
+  const out = result as { stdout?: string } | undefined
+  const run = parseAgyRun(out?.stdout ?? '')
+  if (!run) return
+  const usd = costOf(
+    { input_tokens: run.tokensIn, output_tokens: run.tokensOut, cache_read_input_tokens: run.cached, cache_creation_input_tokens: 0 },
+    tier,
+  )
+  await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + usd }))
+}
+
+async function geminiCommand($: EngineInterface, memory: Memory, sub: string): Promise<string> {
+  let note = ''
+  switch (sub) {
+    case 'on':
+      await changeSettings($, s => ({ ...s, gemini: true }))
+      await checkGemini($, memory)
+      note = 'Gemini helper on.'
+      break
+    case 'off':
+      await changeSettings($, s => ({ ...s, gemini: false }))
+      note = 'Gemini helper off: the lead no longer sees it.'
+      break
+    case 'check':
+      await checkGemini($, memory)
+      break
+    case 'install':
+      note = await installGemini($, memory)
+      break
+    case '':
+      break
+    default:
+      note = `Unknown option "gemini ${sub}".`
+  }
+  const settings = await read($, settingsAtom)
+  return [note, geminiStatusText(await read($, geminiAtom), settings.gemini)].filter(Boolean).join('\n\n')
 }

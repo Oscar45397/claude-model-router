@@ -1,0 +1,196 @@
+import type { GeminiState, RouterTier } from '../types'
+import { clip } from './classify'
+
+/**
+ * Gemini helpers through Google's Antigravity CLI (`agy -p`). They run on the
+ * person's Google AI plan, so they spend no Claude usage at all. Optional:
+ * offered only when `agy` is installed and signed in, and `/router gemini off`
+ * turns them off.
+ */
+
+export const GEMINI = 'gemini'
+export const GEMINI_TYPE = `model-router:${GEMINI}`
+
+/**
+ * The Gemini 4 models, with the numbers they were ranked on (fetched
+ * 2026-12-01; sources in docs/gemini-models.md). `aa` is the Artificial
+ * Analysis Intelligence Index at the model's highest thinking level,
+ * `taskUsd` and `taskMin` AA's cost and time per task.
+ */
+export type GeminiModel = {
+  base: string
+  label: string
+  input: number
+  output: number
+  aa: number
+  taskUsd: number
+  taskMin: number
+  levels: readonly string[]
+}
+
+export const GEMINI_MODELS: readonly GeminiModel[] = [
+  { base: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', input: 1.5, output: 7.5, aa: 54, taskUsd: 3.16, taskMin: 15.1, levels: ['low', 'medium', 'high', 'xhigh'] },
+  { base: 'gemini-4-neon', label: 'Gemini 4 Neon', input: 3, output: 15, aa: 62, taskUsd: 6.44, taskMin: 22.9, levels: ['low', 'medium', 'high', 'xhigh'] },
+  // Carbon costs more per task than Neon, scores lower and is slower: used only when Neon is missing.
+  { base: 'gemini-4-carbon', label: 'Gemini 4 Carbon', input: 4, output: 20, aa: 60, taskUsd: 7.76, taskMin: 35.1, levels: ['low', 'medium', 'high'] },
+]
+
+/**
+ * Which Gemini model and thinking level stands in for each Claude tier, in
+ * order of preference. Hydrogen scores level with Sonnet (54 vs 55), Neon above
+ * Opus (62 vs 59); for the tiniest edits Hydrogen's low level is enough.
+ */
+const PICKS: Record<RouterTier, readonly string[]> = {
+  haiku: ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium'],
+  sonnet: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-xhigh'],
+  opus: ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-high'],
+  fable: ['gemini-4-neon-xhigh', 'gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-xhigh'],
+}
+
+/** The model id to run a task of `tier` on, from those the account lists; null when none fits. */
+export function pickGeminiModel(tier: RouterTier, available: readonly string[]): string | null {
+  const have = new Set(available)
+  const pick = PICKS[tier].find(id => have.has(id))
+  if (pick) return pick
+  return available.find(id => id.startsWith('gemini-4-hydrogen')) ?? null
+}
+
+export function labelOf(id: string): string {
+  const model = GEMINI_MODELS.find(m => id.startsWith(`${m.base}-`) || id === m.base)
+  const level = model ? id.slice(model.base.length + 1) : ''
+  return model ? `${model.label}${level ? ` (${level})` : ''}` : id
+}
+
+/** The best model the account has: what "up to" reads in the delegation text. */
+export function bestGemini(available: readonly string[]): string | null {
+  return pickGeminiModel('fable', available)
+}
+
+/** Model ids from `agy models`: the first column of each `gemini-…` line. */
+export function parseModels(stdout: string): string[] {
+  return stdout
+    .split('\n')
+    .map(line => line.trim().split(/\s+/)[0] ?? '')
+    .filter(id => /^gemini-4-[a-z]+-[a-z]+$/.test(id))
+}
+
+/** Finds `agy` on the PATH, or where its installer puts it. */
+export const FIND_AGY = [
+  '/bin/sh',
+  '-lc',
+  'command -v agy 2>/dev/null || { [ -x "$HOME/.local/bin/agy" ] && echo "$HOME/.local/bin/agy"; }',
+]
+
+export const INSTALL_URL = 'https://antigravity.google/docs/cli/install'
+
+/** The official installer for this system, or null where there is none to run. */
+export function installArgv(system: string): string[] | null {
+  const s = system.toLowerCase()
+  if (s.includes('windows') || s.includes('win32') || s.includes('mingw')) {
+    return ['powershell', '-NoProfile', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex']
+  }
+  if (s.includes('darwin') || s.includes('linux')) {
+    return ['/bin/sh', '-c', 'curl -fsSL https://antigravity.google/cli/install.sh | bash']
+  }
+  return null
+}
+
+export const INSTALL_COMMAND = 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+
+export const NO_GEMINI: GeminiState = {
+  status: 'unknown',
+  path: null,
+  models: [],
+  error: null,
+  isDismissed: false,
+  runs: 0,
+  savedUsd: 0,
+}
+
+const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
+
+/** The one command the Gemini helper runs: the brief is read from a file, so it is never retyped. */
+export function agyCommand(agyPath: string, model: string, briefPath: string): string {
+  return `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model} --output-format json --print-timeout 9m`
+}
+
+/** What the helper's brief turns into: the command to run, then the task for its check. */
+export function wrapBrief(command: string, model: string, brief: string): string {
+  return `Gemini model: ${labelOf(model)}
+
+Run this command once with the Bash tool, with timeout 600000 (it can take minutes):
+
+${command}
+
+The task it hands to Gemini (already in the file the command reads; do not retype it):
+
+${brief}`
+}
+
+export const GEMINI_PROMPT = `You hand one task to Gemini through Google's Antigravity CLI and report what it did. You do not do the task yourself.
+
+How to work:
+1. Run the command your brief gives, exactly as written, once, with the Bash tool and timeout 600000. Do not change it or retype the task into it.
+2. It prints JSON: "status" (SUCCESS when Gemini finished) and "response" (what Gemini says it did).
+3. Check the work: run \`git status --short\` and \`git diff --stat\` when this is a git repository, and run the check the task names (a test, a build) once. Do not fix anything yourself.
+
+Reply briefly: what Gemini changed (files), the result of your check, and anything the lead should know. Quote Gemini's response only as far as it helps.
+If the status is not SUCCESS, the command failed, or the check fails, make your last line: HANDOFF: <one-line reason>`
+
+/** What a finished `agy -p --output-format json` run printed: its status and tokens. */
+export type AgyRun = { status: string; tokensIn: number; tokensOut: number; cached: number }
+
+export function parseAgyRun(stdout: string): AgyRun | null {
+  const start = stdout.indexOf('{"conversation_id"')
+  const text = start >= 0 ? stdout.slice(start) : stdout.trim()
+  try {
+    const v = JSON.parse(text.split('\n')[0] ?? '') as {
+      status?: string
+      usage?: { input_tokens?: number; output_tokens?: number; thinking_tokens?: number; cache_read_tokens?: number }
+    }
+    if (typeof v.status !== 'string') return null
+    const u = v.usage ?? {}
+    return {
+      status: v.status,
+      tokensIn: u.input_tokens ?? 0,
+      tokensOut: (u.output_tokens ?? 0) + (u.thinking_tokens ?? 0),
+      cached: u.cache_read_tokens ?? 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** The delegation line for the Gemini helper, or null when it is not offered. */
+export function geminiLine(state: GeminiState): string | null {
+  if (state.status !== 'ready' || state.models.length === 0) return null
+  const best = bestGemini(state.models)
+  const hasStrong = best !== null && /neon|carbon/.test(best)
+  return `- ${GEMINI_TYPE} (Gemini through the Antigravity CLI, up to ${labelOf(best ?? state.models[0] ?? 'gemini')}): runs on the user's Google AI plan, so it spends none of their Claude usage. Give it a self-contained task with everything it needs in the brief: a feature, a bug with a known cause, tests, a script, edits across a few files${hasStrong ? ', or a hard but self-contained part' : ''}. The router picks the Gemini model by how hard the task is. Prefer it over the Claude helpers for such tasks; keep a Claude helper for a tiny edit, or for work that needs this session's connectors, browser or conversation.`
+}
+
+/** The rows `/router gemini` shows. */
+export function geminiStatusText(state: GeminiState, isOn: boolean): string {
+  const head = `Gemini helpers: ${isOn ? 'on' : 'off'}`
+  const where =
+    state.status === 'ready'
+      ? `Antigravity CLI: ${state.path} · models: ${state.models.length > 0 ? state.models.map(labelOf).join(', ') : 'none listed'}`
+      : state.status === 'missing'
+        ? `Antigravity CLI not found. Install it with /router gemini install, or run: ${INSTALL_COMMAND}`
+        : state.status === 'signed-out'
+          ? `Antigravity CLI found at ${state.path}, but it lists no Gemini models: run \`agy\` once in a terminal to sign in, then /router gemini check.${state.error ? ` (${clip(state.error, 160)})` : ''}`
+          : state.status === 'installing'
+            ? 'Installing the Antigravity CLI…'
+            : state.status === 'failed'
+              ? `Install failed: ${clip(state.error ?? 'unknown error', 200)}. Install by hand: ${INSTALL_COMMAND}`
+              : 'Antigravity CLI: not checked yet'
+  const runs = state.runs > 0 ? `This session: ${state.runs} Gemini run${state.runs === 1 ? '' : 's'}, about $${state.savedUsd.toFixed(2)} of Claude usage not spent.` : ''
+  return [
+    head,
+    where,
+    runs,
+    'Commands: /router gemini on · off · check · install',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}

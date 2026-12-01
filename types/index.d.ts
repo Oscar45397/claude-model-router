@@ -18,6 +18,24 @@ export type RouterSettings = {
   /** The tier the expert helper runs on, which may be above the lead; null keeps every helper at or below the lead. */
   upTo: 'opus' | 'fable' | null
   effort: EffortPreset
+  /** Offer the Gemini helper (Antigravity CLI) when it is installed. On by default. */
+  gemini: boolean
+}
+
+/** Where the Antigravity CLI stands on this machine, and what Gemini runs did this session. */
+export type GeminiState = {
+  status: 'unknown' | 'checking' | 'missing' | 'installing' | 'signed-out' | 'ready' | 'failed'
+  /** The `agy` executable, once found. */
+  path: string | null
+  /** Model ids `agy models` lists for this account. */
+  models: string[]
+  /** The last install or check error, cut short. */
+  error: string | null
+  /** The person said "not now" to installing it in this session. */
+  isDismissed: boolean
+  runs: number
+  /** What those runs' tokens would have cost on the Claude tier they stood in for. */
+  savedUsd: number
 }
 
 export type HelperOutcome = 'sent' | 'raised' | 'escalated' | 'handed-back' | 'struggled' | 'refused' | 'reused'
@@ -140,6 +158,8 @@ declare module 'claude-code' {
       moves: Shaped<RouterMove[]>
       /** The "Why?" answer shown under a suggestion. */
       answer: Shaped<RouterAnswer | null>
+      /** The Antigravity CLI and this session's Gemini runs. */
+      gemini: Shaped<GeminiState>
     }
   }
 }

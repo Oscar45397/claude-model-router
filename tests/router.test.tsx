@@ -4,6 +4,7 @@ import type { On } from 'claude-code'
 
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
+import { installArgv, parseAgyRun, parseModels, pickGeminiModel } from '../hooks/gemini'
 import {
   addLesson,
   isSameTask,
@@ -25,6 +26,7 @@ const SONNET = 'claude-sonnet-5-5'
 const QUICK = 'model-router:quick-fix'
 const WORKER = 'model-router:worker'
 const EXPERT = 'model-router:expert'
+const GEMINI = 'model-router:gemini'
 
 type Spawned = { subagentType: string; model: string | undefined; prompt: string }
 
@@ -55,6 +57,12 @@ type Seen = {
   /** What Haiku is asked when it explains, and what it answers. */
   explained: { system: string; prompt: string }[]
   explainReply: string
+  /** What `agy` looks like on this machine. */
+  agy: 'ready' | 'missing' | 'signed-out' | 'neon-less' | 'slow'
+  /** What an `agy -p` run prints. */
+  agyStdout: string
+  /** Commands the mod ran on the host. */
+  ran: string[][]
 }
 
 const BY_HAND = {
@@ -84,6 +92,9 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     agents: [],
     explained: [],
     explainReply: 'Needed: `npm test fail` failed the same way 3 times with nothing working in between.',
+    agy: 'ready',
+    agyStdout: '',
+    ran: [],
   }
   let agents = 0
   mock.store(on, stored)
@@ -184,6 +195,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
   })
   on('tool.call', (_, e) => {
     const call = JSON.stringify(e)
+    if (call.includes('agy -p')) return { result: { stdout: seen.agyStdout, stderr: '' } as never }
     if (call.includes('guarded')) {
       const text = 'This agent is isolated in the worktree /w, but this command is too complex to verify'
       return { result: text, text, isError: true as const }
@@ -191,6 +203,26 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     if (call.includes('lookup-missing')) return { result: 'Exit code 2', text: 'Exit code 2', isError: true as const, isReadOnly: true as const }
     return call.includes('fail') ? { result: 'error: build failed', text: 'error: build failed', isError: true as const } : { result: {} }
   })
+  on('process.run', (_, e) => {
+    seen.ran.push([...e.argv])
+    if (seen.agy === 'slow') return new Promise(() => undefined)
+    const done = (exitCode: number, stdout = '', stderr = '') => ({
+      value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false },
+    })
+    const script = e.argv.join(' ')
+    if (script.includes('command -v agy')) return seen.agy === 'missing' ? done(1) : done(0, '/home/test/.local/bin/agy\n')
+    if (script.includes('install.sh')) {
+      seen.agy = 'ready'
+      return done(0, 'installed')
+    }
+    if (e.argv[1] === 'models') {
+      if (seen.agy === 'signed-out') return done(1, '', 'not signed in')
+      const neon = seen.agy === 'neon-less' ? '' : 'gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
+      return done(0, `Fetching available models...\n${neon}gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n`)
+    }
+    return done(127, '', 'not found')
+  })
+  on('session.machine', () => ({ value: { sysname: 'Darwin', release: '25.0.0', machine: 'arm64', packageManagers: [], runtimes: [] } }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
 
@@ -343,6 +375,7 @@ describe('setting up the lead', () => {
       { name: 'quick-fix', model: 'haiku', background: true },
       { name: 'worker', model: 'sonnet', background: true },
       { name: 'expert', model: 'opus', background: true },
+      { name: 'gemini', model: 'haiku', background: true },
     ])
   })
 
@@ -1366,5 +1399,120 @@ describe('/router-ask', () => {
     await ui.press({ key: 'router-dismiss' })
     expect(await ui.find({ type: 'Text', text: /Doubtful/ })).toBeUndefined()
     await ui.unmount()
+  })
+})
+
+describe('Gemini helper (Antigravity CLI)', () => {
+  /** Waits for the background check the session start began. */
+  const checked = ($: Engine) => $.command.run({ command: 'router', args: 'gemini check', ...BY_HAND })
+
+  test('picks Hydrogen for routine work and Neon for hard work, never Carbon while Neon is there', () => {
+    const all = ['gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-4-carbon-high', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh']
+    expect(pickGeminiModel('haiku', all)).toBe('gemini-4-hydrogen-low')
+    expect(pickGeminiModel('sonnet', all)).toBe('gemini-4-hydrogen-high')
+    expect(pickGeminiModel('opus', all)).toBe('gemini-4-neon-high')
+    expect(pickGeminiModel('fable', all)).toBe('gemini-4-neon-xhigh')
+    // A plan without Neon (Gemini's free tier) gets Hydrogen at its highest level for hard work.
+    const free = ['gemini-4-hydrogen-low', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh']
+    expect(pickGeminiModel('opus', free)).toBe('gemini-4-hydrogen-xhigh')
+    expect(pickGeminiModel('opus', [])).toBeNull()
+  })
+
+  test('reads agy output', () => {
+    expect(parseModels('Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-low\tClaude\ngemini-pro-orchestrator\tOrchestrator')).toEqual(['gemini-4-neon-high'])
+    const run = parseAgyRun('{"conversation_id":"x","status":"SUCCESS","response":"done","usage":{"input_tokens":1000,"output_tokens":200,"thinking_tokens":50,"cache_read_tokens":300}}')
+    expect(run).toEqual({ status: 'SUCCESS', tokensIn: 1000, tokensOut: 250, cached: 300 })
+    expect(parseAgyRun('error: not signed in')).toBeNull()
+    expect(installArgv('Darwin')?.join(' ')).toContain('https://antigravity.google/cli/install.sh')
+    expect(installArgv('Windows_NT')?.join(' ')).toContain('install.ps1')
+  })
+
+  test('when agy is installed, the lead is told about the Gemini helper', async ($, on) => {
+    engine(on)
+    await start($)
+    await checked($)
+    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
+    const text = sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    expect(text).toContain(GEMINI)
+    expect(text).toContain('Gemini 4 Neon (xhigh)')
+    expect(text).toContain('spends none of their Claude usage')
+  })
+
+  test('a Gemini spawn runs on Haiku with the agy command, and the model follows how hard the task is', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | hard concurrency bug')
+    await start($)
+    await checked($)
+    await spawnAs($, OPUS, GEMINI, 'Find and fix the race condition in queue.ts')
+    const spawned = lastSpawn(seen)
+    expect(spawned?.model).toBe('haiku')
+    expect(spawned?.prompt).toContain("'/home/test/.local/bin/agy' -p")
+    expect(spawned?.prompt).toContain('--model gemini-4-neon-high')
+    expect(spawned?.prompt).toContain('Find and fix the race condition in queue.ts')
+    const brief = Object.entries(seen.files).find(([path]) => path.includes('/model-router/gemini/brief-'))
+    expect(brief?.[1]).toBe('Find and fix the race condition in queue.ts')
+
+    seen.reply = 'sonnet | small feature'
+    await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-hydrogen-high')
+  })
+
+  test("a Gemini run's tokens count as Claude usage not spent", async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | small feature')
+    await start($)
+    await checked($)
+    const agentId = await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
+    seen.agyStdout = '{"conversation_id":"c","status":"SUCCESS","response":"ok","usage":{"input_tokens":100000,"output_tokens":10000,"thinking_tokens":0,"cache_read_tokens":0}}'
+    await $.tool.call({ tool: 'Bash', command: 'agy -p ...', agentId } as Parameters<Engine['tool']['call']>[0])
+    const status = await $.command.run({ command: 'router', args: 'gemini', ...BY_HAND })
+    // 100K in and 10K out at Sonnet's $2/$10: $0.30.
+    expect(status.text).toContain('1 Gemini run, about $0.30 of Claude usage not spent')
+  })
+
+  test('/router gemini off hides it from the lead and refuses a spawn', async ($, on) => {
+    engine(on)
+    await start($)
+    await checked($)
+    const off = await $.command.run({ command: 'router', args: 'gemini off', ...BY_HAND })
+    expect(off.text).toContain('Gemini helper off')
+    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
+    expect(sections.find(s => s.id === 'model-router:delegation')?.text).not.toContain(GEMINI)
+    const refused = await trySpawn($, OPUS, GEMINI, 'Add a flag')
+    expect(refused.deny).toContain('/router gemini on')
+  })
+
+  test('first run without agy: the band offers Install, which runs the official installer and sets it up', async ($, on) => {
+    const seen = engine(on)
+    seen.agy = 'missing'
+    await start($)
+    await checked($)
+    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
+    expect(sections.find(s => s.id === 'model-router:delegation')?.text).not.toContain(GEMINI)
+    expect((await trySpawn($, OPUS, GEMINI, 'Add a flag')).deny).toContain('not set up')
+
+    const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+    expect(await ui.find({ type: 'Text', text: /need the Antigravity CLI/ })).toBeDefined()
+    await ui.press({ key: 'router-gemini-install' })
+    expect(seen.ran.some(argv => argv.join(' ').includes('curl -fsSL https://antigravity.google/cli/install.sh | bash'))).toBe(true)
+    expect(seen.toasts.some(t => t.includes('Gemini helpers are ready'))).toBe(true)
+    expect(await ui.find({ type: 'Text', text: /Antigravity CLI/ })).toBeUndefined()
+  })
+
+  test('installed but signed out: the band says to sign in; Not now hides it', async ($, on) => {
+    const seen = engine(on)
+    seen.agy = 'signed-out'
+    await start($)
+    await checked($)
+    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect(await ui.find({ type: 'Text', text: /run `agy` once in a terminal to sign in/ })).toBeDefined()
+    await ui.press({ key: 'router-gemini-later' })
+    expect(await ui.find({ type: 'Text', text: /sign in/ })).toBeUndefined()
+  })
+
+  test('the next session offers Gemini from its first prompt, from what the last check found', async ($, on) => {
+    const seen = engine(on, OPUS, 'haiku | one-line edit', { gemini: { path: '/opt/agy', models: ['gemini-4-hydrogen-high'] } })
+    seen.agy = 'slow'
+    await start($)
+    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
+    expect(sections.find(s => s.id === 'model-router:delegation')?.text).toContain('Gemini 4 Hydrogen (high)')
   })
 })

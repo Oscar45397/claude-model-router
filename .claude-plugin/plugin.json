@@ -1,7 +1,7 @@
 {
   "name": "model-router",
-  "version": "0.6.0",
-  "description": "Makes your session model the lead agent: typos and small todos go to a Haiku helper, routine tasks to a Sonnet helper, optionally the hardest part to a reviewed Opus or Fable expert. Sets helper effort per tier, learns which tasks need more, and suggests a stronger model only on evidence. /router shows what helpers saved across sessions, and /router-ask has Haiku explain why work moved up.",
+  "version": "0.7.0",
+  "description": "Makes your session model the lead agent: typos and small todos go to a Haiku helper, routine tasks to a Sonnet helper, optionally the hardest part to a reviewed Opus or Fable expert. Sets helper effort per tier, learns which tasks need more, and suggests a stronger model only on evidence. An optional Gemini helper (Antigravity CLI, on by default) takes self-contained tasks on your Google AI plan instead of Claude usage. /router shows what helpers saved across sessions, and /router-ask has Haiku explain why work moved up.",
   "license": "MIT",
   "author": {
     "name": "Oscar45397"
