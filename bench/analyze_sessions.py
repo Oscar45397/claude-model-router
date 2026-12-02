@@ -27,7 +27,7 @@ def fam(model):
 
 def steps(path):
     """One usage per API response (a response's content blocks repeat its usage)."""
-    seen, out = set(), []
+    seen, out = {}, []
     for line in open(path, errors="replace"):
         try:
             e = json.loads(line)
@@ -35,17 +35,21 @@ def steps(path):
             continue
         m = e.get("message") or {}
         u, mid = m.get("usage"), m.get("id")
-        if e.get("type") != "assistant" or not u or mid in seen or not fam(m.get("model")):
+        if e.get("type") != "assistant" or not u or not fam(m.get("model")):
             continue
-        seen.add(mid)
+        # One response is several lines, one per content block: its Agent calls may be on a later one.
+        agents = [b.get("id") for b in (m.get("content") or []) if isinstance(b, dict)
+                  and b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")]
+        if mid in seen:
+            seen[mid]["agents"] += agents
+            continue
         cc = u.get("cache_creation") or {}
-        out.append({
+        seen[mid] = {
             "model": m["model"], "in": u.get("input_tokens", 0), "out": u.get("output_tokens", 0),
             "read": u.get("cache_read_input_tokens", 0), "write": u.get("cache_creation_input_tokens", 0),
-            "write1h": cc.get("ephemeral_1h_input_tokens", 0),
-            "agents": [b.get("id") for b in (m.get("content") or []) if isinstance(b, dict)
-                       and b.get("type") == "tool_use" and b.get("name") in ("Agent", "Task")],
-        })
+            "write1h": cc.get("ephemeral_1h_input_tokens", 0), "agents": agents,
+        }
+        out.append(seen[mid])
     return out
 
 

@@ -107,6 +107,16 @@ So a two-request typo fix handed off from a short conversation shows as costing 
 | Keeper replayed over those sessions (8 pings while helpers ran, 3 while waiting) | half of those re-writes avoided, for pings costing a tenth of what they saved: 9% off the leads' cost, net |
 | Classifier replayed over the general-purpose subagents of those sessions | 1 in 8 would have started a tier lower: 4% off their cost |
 
+**Per time it acts**, on the same sessions (`bench/per_run.py`; runs that lost money are counted):
+
+| What it did | Times | Saved money | Average, net | Of what those runs cost without it |
+| --- | --- | --- | --- | --- |
+| Handed work to a router helper (real past runs, priced the new way) | 13 | 11 | +$0.64 | 42% less |
+| Started a subagent a tier lower (replay) | 10 | 10 | +$7.22 | 31% less |
+| Kept the cache through a wait (replay) | 259 | 100 | +$1.51 | 52% less |
+
+The keeper's median wait loses a few cents, because most long waits end after its allowance is used up; the 100 that end in time save about $4.50 each, which is where the average comes from.
+
 Choosing a cheaper model for a subagent is the small lever; not paying twice for the same conversation is the large one. The replays are estimates from recorded usage: the keeper replay assumes every ping is served from the cache, and the classifier replay assumes the cheaper model needs no more steps. Run the same scripts over your own transcripts to see your own split.
 
 ### Gemini helper (optional)
@@ -335,6 +345,7 @@ Savings are net estimates at Anthropic's list API prices, and can be negative. O
 - `tests/router.test.tsx`, `tests/overlay.test.tsx`: run with `claude plugin test .`
 - `bench/`: the measurements behind the numbers above, read from your own transcripts under `~/.claude/projects` (no model calls unless noted):
   - `analyze_sessions.py`: what leads and subagents cost, per request
+  - `per_run.py`: what each hand-off, each lowered subagent and each wait the keeper pinged through came to, net
   - `idle_rewrites.py`: cache re-writes after idle gaps, and a replay of the keeper over them (`--list` for each re-write)
   - `classify_history.py`: the router's own classifier over past general-purpose briefs (asks Haiku once per brief; `--summary` asks nothing)
   - `simulate_compaction.py`: what a smaller compaction window would have saved on past helper runs
