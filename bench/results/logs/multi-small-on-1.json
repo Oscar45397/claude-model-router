@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "multi-small",
+  "kind": "several small items",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.3890214,
+  "by_model": {
+   "opus": {
+    "tokens": 233665,
+    "output": 1540,
+    "cost": 0.3890214
+   }
+  },
+  "turns": 4,
+  "wall_s": 19.8,
+  "is_error": false,
+  "at": "2026-12-02T20:45:54"
+ },
+ "result": "I made all three changes, and all 5 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n1. **`README.md`**: changed \"recieve\" to \"receive\" on line 4.\n2. **`shop/stats.py`**: added `median(values)`. It raises `ValueError` on empty input. For an even number of values it returns the average of the two middle ones. New tests in `tests/test_stats.py` check odd, even and single-value input, plus the empty-input error.\n3. **`shop/inventory.py`**: `Inventory.remove` now raises `ValueError(\"qty must be positive\")` when `qty <= 0`, the same check `add` already does. I ran it directly with 0 and -1, and both raise.\n\nThese were too small to be worth handing to helpers, so I did them myself. Nothing is committed.",
+ "diffstat": " README.md         |  2 +-\n shop/inventory.py |  2 ++\n shop/stats.py     | 11 +++++++++++\n 3 files changed, 14 insertions(+), 1 deletion(-)\n"
+}

@@ -1,0 +1,13 @@
+task,kind,arm,runs,passed,avg_cost_usd,avg_wall_s,avg_opus_tokens,avg_sonnet_tokens,avg_haiku_tokens
+bugfix-dates,bug, known cause,off,1,1,0.3408,11.3,161878,0,0
+bugfix-dates,bug, known cause,on,1,1,0.5252,12.2,159356,0,0
+feature-json,small feature,off,1,1,0.4129,26.1,230344,0,0
+feature-json,small feature,on,1,1,0.3984,20.8,163387,0,0
+multi-small,several small items,off,1,1,0.379,19.4,225945,0,0
+multi-small,several small items,on,1,1,0.389,19.8,233665,0,0
+refactor-parsing,refactor,off,1,1,0.4197,24.4,297061,0,0
+refactor-parsing,refactor,on,1,1,0.4606,31.5,373437,0,0
+rename-typo,mechanical,off,1,1,0.3621,15.6,223664,0,0
+rename-typo,mechanical,on,1,1,0.5402,15.7,219762,0,0
+tests-inventory,tests for existing code,off,1,1,0.4103,29.1,167530,0,0
+tests-inventory,tests for existing code,on,1,1,0.422,28.4,234826,0,0

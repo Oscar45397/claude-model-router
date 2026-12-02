@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "tests-inventory",
+  "kind": "tests for existing code",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4220352,
+  "by_model": {
+   "opus": {
+    "tokens": 234826,
+    "output": 2834,
+    "cost": 0.4220352
+   }
+  },
+  "turns": 5,
+  "wall_s": 28.4,
+  "is_error": false,
+  "at": "2026-12-02T20:45:44"
+ },
+ "result": "I added `tests/test_inventory.py` with 23 tests for `shop/inventory.py`. The full suite passes: `python3 -m unittest discover -s tests -t .` ran 24 tests, the new ones plus the existing storage test, all OK.\n\nWhat the tests cover:\n- **Setup:** a new inventory starts empty, and two inventories don't share stock.\n- **`add`:** adding a new item, adding to an existing one, and keeping separate items apart. Adding zero or a negative amount raises `ValueError` (\"qty must be positive\") and leaves the stock unchanged.\n- **`remove`:** removing part of the stock, and removing all of it, which deletes the item. Removing more than is held, or an item that isn't there, raises `OutOfStock` with the item code and changes nothing. Removing 0 does nothing.\n- **`count`:** an unknown item returns 0 without adding an entry, and the count is right after an add and a remove.\n- **`low_stock`:** the default threshold of 5 lists only items with fewer than 5, in sorted order. The tests also cover custom thresholds, an empty inventory and items that have been fully removed, and check that the result is a list.\n\nTwo behaviours the tests record as they are, though they may not be intended:\n- `remove` accepts zero or negative amounts. Removing a negative amount adds stock, and that case isn't tested.\n- `remove(sku, 0)` on an item you don't have adds it with a count of 0. That entry then shows up in `low_stock()`.\n\nIf either should raise an error instead, I can change `inventory.py` and add tests for it.",
+ "diffstat": ""
+}

@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "multi-small",
+  "kind": "several small items",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.3789706,
+  "by_model": {
+   "opus": {
+    "tokens": 225945,
+    "output": 1576,
+    "cost": 0.3789706
+   }
+  },
+  "turns": 4,
+  "wall_s": 19.4,
+  "is_error": false,
+  "at": "2026-12-02T20:46:04"
+ },
+ "result": "All three changes are made, and the full test suite passes (6 tests).\n\n1. **`README.md`**: changed \"recieve\" to \"receive\".\n2. **`shop/stats.py`**: added `median(values)`. It works on any iterable, raises `ValueError(\"no values\")` on empty input, and averages the two middle values when the count is even. The new `tests/test_stats.py` checks odd and even counts, a single value, a generator as input, and that empty input raises `ValueError`.\n3. **`shop/inventory.py`**: `Inventory.remove` now raises `ValueError(\"qty must be positive\")` when `qty <= 0`, the same message `add` uses. I checked by hand that `0` and `-1` both raise and leave the stock unchanged. I didn't add a unit test for this since you didn't ask for one.\n\nNothing is committed.",
+ "diffstat": " README.md         |  2 +-\n shop/inventory.py |  2 ++\n shop/stats.py     | 11 +++++++++++\n 3 files changed, 14 insertions(+), 1 deletion(-)\n"
+}

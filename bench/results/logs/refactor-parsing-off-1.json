@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "refactor-parsing",
+  "kind": "refactor",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4196638,
+  "by_model": {
+   "opus": {
+    "tokens": 297061,
+    "output": 2164,
+    "cost": 0.4196638
+   }
+  },
+  "turns": 5,
+  "wall_s": 24.4,
+  "is_error": false,
+  "at": "2026-12-02T20:46:22"
+ },
+ "result": "The refactor is finished and all 4 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n**What changed:**\n- **New `shop/parsing.py`:** it now holds `parse_date` and `parse_row(row: dict) -> dict`. `parse_row` turns `id` and `qty` into integers, `price` into a float and `date` into a date, and leaves `sku` as text, the same as before.\n- **Unpadded dates:** `parse_date` now splits the text on `-` instead of reading fixed character positions, so `2026-1-5` parses as well as `2026-01-17`.\n- **`shop/storage.py`:** `load_orders` now just reads the CSV rows and passes each one to `parse_row`. It also imports `parse_date` from the new module, so `from shop.storage import parse_date` still works.\n- **`tests/test_storage.py`:** I added three tests: one for an unpadded date, one for `parse_row`, and one checking that the `shop.storage` import still points to the same function.\n\n**One behaviour change:** before this change, `python3 -m shop.cli report` crashed on the bundled `data/orders.csv`, because that file contains unpadded dates (`ValueError: invalid literal for int() with base 10: '1-'`). It now runs and prints the report (Revenue: 10.5). Rows with padded dates give the same result as before.\n\nI haven't committed anything; the changes are in the working tree.",
+ "diffstat": " shop/storage.py       | 18 ++----------------\n tests/test_storage.py | 16 ++++++++++++++++\n 2 files changed, 18 insertions(+), 16 deletions(-)\n"
+}

@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "tests-inventory",
+  "kind": "tests for existing code",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.41029220000000005,
+  "by_model": {
+   "opus": {
+    "tokens": 167530,
+    "output": 3224,
+    "cost": 0.41029220000000005
+   }
+  },
+  "turns": 3,
+  "wall_s": 29.1,
+  "is_error": false,
+  "at": "2026-12-02T20:45:58"
+ },
+ "result": "I added `tests/test_inventory.py` with 29 tests covering every public method of `Inventory`, plus the `OutOfStock` exception. They all pass, along with the existing storage test (30 total, run with `python3 -m unittest discover -s tests -t .`).\n\nWhat's covered:\n- **Constructor:** a new inventory starts empty, and separate inventories don't share stock.\n- **`add`:** adding a new item, adding more of the same item, and keeping items separate. A quantity of zero or below raises `ValueError` and leaves existing stock unchanged.\n- **`remove`:** removing part of the stock, removing several times, and removing all of it, which deletes the item. Removing more than is in stock, an unknown item, or an item that was already used up raises `OutOfStock` with the item name, and stock is left unchanged. Other items aren't affected.\n- **`count`:** an unknown item returns 0 and isn't added to the inventory.\n- **`low_stock`:** the default threshold of 5 only reports items with fewer than 5. Also tested: results come back sorted as a list, custom thresholds, the boundary at the threshold, an empty inventory, and items that have been fully removed.\n\n**Bug found in `remove`:** it doesn't check the quantity. `remove(\"apple\", -3)` adds 3 to the stock instead of raising an error. I didn't write a test that treats this as correct. If you want it fixed, the fix is to reject a quantity of zero or below in `remove` the same way `add` does; I can make that change and add a test for it.",
+ "diffstat": ""
+}

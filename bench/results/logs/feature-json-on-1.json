@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "feature-json",
+  "kind": "small feature",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": false,
+  "check_error": "Traceback (most recent call last):\n  File \"<string>\", line 6, in <module>\n    assert d['totals']['BAN']==18 and abs(d['revenue']-11.0)<0.01, d\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: {'totals': {'APL': 4, 'BAN': 18, 'CHR': 40}, 'revenue': 10.5}\n",
+  "cost_usd": 0.39835940000000003,
+  "by_model": {
+   "opus": {
+    "tokens": 163387,
+    "output": 2051,
+    "cost": 0.39835940000000003
+   }
+  },
+  "turns": 3,
+  "wall_s": 20.8,
+  "is_error": false,
+  "at": "2026-12-02T20:45:28"
+ },
+ "result": "I added `report --json`. It prints one JSON object on one line:\n\n```\n$ python3 -m shop.cli report --json\n{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}\n```\n\nI also fixed the bug that was blocking it. Before this change, `report` crashed on the real data with `ValueError: invalid literal for int() with base 10: '1-'`. `parse_date` in `shop/storage.py` read the date from fixed character positions, so dates without leading zeros like `2026-1-5` in `data/orders.csv` broke it. It now splits on `-`, so dates work with or without leading zeros.\n\n- **`shop/cli.py`:** a new `report_json()` builds the output from the same functions the plain report uses. `main` calls it when `--json` follows `report`. The plain report prints exactly what it did before, and the usage line now shows `report [--json]`.\n- **`tests/test_cli.py`:** new tests check the JSON output against a small temporary CSV, check that `main([\"report\", \"--json\"])` reaches the JSON report, and check that unpadded dates are read correctly.\n\nAll 4 tests pass with `python3 -m unittest discover -s tests -t .`. One difference from the plain report: if there are no orders, the JSON version prints `{\"totals\": {}, \"revenue\": 0}` rather than the \"No orders\" message. Nothing is committed yet.",
+ "diffstat": " shop/cli.py     | 15 +++++++++++++--\n shop/storage.py |  4 ++--\n 2 files changed, 15 insertions(+), 4 deletions(-)\n"
+}

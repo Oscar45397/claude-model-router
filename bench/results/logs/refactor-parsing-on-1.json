@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "refactor-parsing",
+  "kind": "refactor",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.46061399999999997,
+  "by_model": {
+   "opus": {
+    "tokens": 373437,
+    "output": 2689,
+    "cost": 0.46061399999999997
+   }
+  },
+  "turns": 6,
+  "wall_s": 31.5,
+  "is_error": false,
+  "at": "2026-12-02T20:46:25"
+ },
+ "result": "The row parsing now lives in a new module, `shop/parsing.py`. All 7 tests pass with the unittest command you gave, and `python3 -m shop.cli report` runs on `data/orders.csv` (revenue 10.5).\n\n- **`shop/parsing.py`**: has `parse_date` and `parse_row(row: dict) -> dict`. `parse_row` gives back the same dict as before: `id`, `sku`, `qty`, `price`, `date`.\n- **Dates like `2026-1-5`**: `parse_date` now accepts months and days with or without a leading zero. Text that isn't a date raises a clear `ValueError` with the bad value in the message.\n- **`shop/storage.py`**: `load_orders` now just calls `parse_row` on each CSV row. `parse_date` is imported back into `storage`, so `from shop.storage import parse_date` still works and the existing test passes unchanged.\n- **Tests**: I added `tests/test_parsing.py`. It covers dates with and without the zero, a bad date, `parse_row`, that `storage.parse_date` is the same function as `parsing.parse_date`, and `load_orders` on the real data file.\n\nBefore this change, `load_orders` on the current `data/orders.csv` would have crashed on the first row, because the old code couldn't read `2026-1-5`. \"Keep its behaviour\" therefore means the same output for well-formed rows, plus those rows now loading correctly. I haven't committed anything.",
+ "diffstat": " shop/storage.py | 18 ++----------------\n 1 file changed, 2 insertions(+), 16 deletions(-)\n"
+}

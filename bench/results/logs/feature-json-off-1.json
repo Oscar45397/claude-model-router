@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "feature-json",
+  "kind": "small feature",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": false,
+  "check_error": "Traceback (most recent call last):\n  File \"<string>\", line 6, in <module>\n    assert d['totals']['BAN']==18 and abs(d['revenue']-11.0)<0.01, d\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: {'totals': {'APL': 4, 'BAN': 18, 'CHR': 40}, 'revenue': 10.5}\n",
+  "cost_usd": 0.4128912,
+  "by_model": {
+   "opus": {
+    "tokens": 230344,
+    "output": 2564,
+    "cost": 0.4128912
+   }
+  },
+  "turns": 4,
+  "wall_s": 26.1,
+  "is_error": false,
+  "at": "2026-12-02T20:45:34"
+ },
+ "result": "`python3 -m shop.cli report --json` now prints one JSON object, and the plain report prints exactly what it did before. All 6 tests pass.\n\n```\n$ python3 -m shop.cli report --json\n{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}\n```\n\n**The bug that blocked it:** the `report` command crashed on the real data. Dates in `data/orders.csv` like `2026-1-5` don't have leading zeros, and `parse_date` in `shop/storage.py` read the year, month and day from fixed character positions. I changed it to split the date on `-`, so both `2026-1-5` and `2026-01-17` work. I added a test for the short form in `tests/test_storage.py`.\n\n**The flag itself** (`shop/cli.py`):\n- `report(path, as_json=False)` prints `{\"totals\": {sku: qty}, \"revenue\": number}` on one line, with SKUs sorted.\n- With no orders, it prints `{\"totals\": {}, \"revenue\": 0}` instead of the plain \"No orders\" message.\n- `main` accepts `report` or `report --json`. Any other argument shows the usage line, which now mentions `[--json]`.\n\n**Tests** are in the new file `tests/test_cli.py`. They run against a temporary CSV and check:\n- the JSON output\n- the empty case\n- that the plain output hasn't changed\n- the `--json` flag going through `main`\n\nI haven't committed anything.",
+ "diffstat": " shop/cli.py           | 15 +++++++++++----\n shop/storage.py       |  4 ++--\n tests/test_storage.py |  3 +++\n 3 files changed, 16 insertions(+), 6 deletions(-)\n"
+}

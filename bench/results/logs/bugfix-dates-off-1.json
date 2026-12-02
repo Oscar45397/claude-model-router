@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "bugfix-dates",
+  "kind": "bug, known cause",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.3407768,
+  "by_model": {
+   "opus": {
+    "tokens": 161878,
+    "output": 837,
+    "cost": 0.3407768
+   }
+  },
+  "turns": 3,
+  "wall_s": 11.3,
+  "is_error": false,
+  "at": "2026-12-02T20:45:15"
+ },
+ "result": "I fixed `parse_date` so it accepts dates with or without leading zeros, and `python3 -m shop.cli report` no longer crashes. It now prints the per-SKU totals and revenue 10.5.\n\n- **The bug:** `shop/storage.py` read the month and day from fixed character positions. For a date like `2026-1-5`, that grabbed the wrong characters and failed.\n- **The fix:** `parse_date` now splits the string on `-` and converts each part to a number, so `2026-1-5` and `2026-01-05` both work.\n- **The test:** I added `test_unpadded` to `tests/test_storage.py`. It checks `2026-1-5` and `2026-2-21`.\n\nBoth tests pass with `python3 -m unittest discover -s tests -t .`. I haven't committed anything.",
+ "diffstat": " shop/storage.py       | 4 ++--\n tests/test_storage.py | 4 ++++\n 2 files changed, 6 insertions(+), 2 deletions(-)\n"
+}

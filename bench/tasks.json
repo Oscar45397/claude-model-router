@@ -1,0 +1,38 @@
+[
+  {
+    "id": "rename-typo",
+    "kind": "mechanical",
+    "prompt": "Rename the function calc_totl to calc_total everywhere in this project, and fix the spelling of 'recieve' everywhere it appears (README and code).",
+    "check": "import pathlib,subprocess\ntext=''.join(p.read_text() for p in pathlib.Path('.').rglob('*') if p.is_file() and p.suffix in ('.py','.md'))\nassert 'calc_totl' not in text, 'calc_totl still present'\nassert 'recieve' not in text, 'typo still present'\nfrom shop.storage import calc_total\nassert calc_total([{'qty':2,'price':1.5}])==3.0"
+  },
+  {
+    "id": "bugfix-dates",
+    "kind": "bug, known cause",
+    "prompt": "`python3 -m shop.cli report` crashes because shop/storage.py parse_date assumes zero-padded months and days, but data/orders.csv has dates like 2026-1-5. Fix parse_date to accept both, and add a unittest for the unpadded case in tests/test_storage.py.",
+    "check": "from datetime import date\nfrom shop.storage import parse_date\nassert parse_date('2026-1-5')==date(2026,1,5)\nassert parse_date('2026-12-25')==date(2026,12,25)\nimport subprocess,sys\nr=subprocess.run([sys.executable,'-m','shop.cli','report'],capture_output=True,text=True)\nassert r.returncode==0 and 'Revenue' in r.stdout, r.stderr\nassert 'unpad' in open('tests/test_storage.py').read().lower() or open('tests/test_storage.py').read().count('def test')>=2"
+  },
+  {
+    "id": "feature-json",
+    "kind": "small feature",
+    "prompt": "Add a --json flag to the report command in shop/cli.py: `python3 -m shop.cli report --json` prints one JSON object {\"totals\": {sku: qty}, \"revenue\": number}. Keep the plain report as it is. Add a unittest for it under tests/. If it is blocked by a bug elsewhere, fix that too.",
+    "check": "import json,subprocess,sys\nr=subprocess.run([sys.executable,'-m','shop.cli','report','--json'],capture_output=True,text=True)\nassert r.returncode==0, r.stderr\nd=json.loads(r.stdout)\nassert d['totals']['BAN']==18 and abs(d['revenue']-10.5)<0.01, d\nr=subprocess.run([sys.executable,'-m','shop.cli','report'],capture_output=True,text=True)\nassert 'Revenue' in r.stdout"
+  },
+  {
+    "id": "tests-inventory",
+    "kind": "tests for existing code",
+    "prompt": "Write thorough unittest tests for shop/inventory.py in tests/test_inventory.py, covering every public method and the error cases. Run them; they must pass.",
+    "check": "import re\nsrc=open('tests/test_inventory.py').read()\nassert len(re.findall(r'def test',src))>=5, 'fewer than 5 tests'\nimport subprocess,sys\nr=subprocess.run([sys.executable,'-m','unittest','tests.test_inventory','-q'],capture_output=True,text=True)\nassert r.returncode==0, r.stderr[-400:]"
+  },
+  {
+    "id": "multi-small",
+    "kind": "several small items",
+    "prompt": "Three small things: (1) fix the typo 'recieve' in README.md; (2) add a function median(values) to shop/stats.py that raises ValueError on empty input, with a unittest in tests/test_stats.py; (3) make Inventory.remove in shop/inventory.py raise ValueError when qty is not positive.",
+    "check": "assert 'recieve' not in open('README.md').read()\nfrom shop.stats import median\nassert median([3,1,2])==2 and median([1,2,3,4])==2.5\ntry:\n    median([]); raise SystemExit('median([]) did not raise')\nexcept ValueError: pass\nfrom shop.inventory import Inventory\ni=Inventory(); i.add('A',2)\ntry:\n    i.remove('A',0); raise SystemExit('remove(0) did not raise')\nexcept ValueError: pass\nimport subprocess,sys\nr=subprocess.run([sys.executable,'-m','unittest','discover','-s','tests','-t','.','-q'],capture_output=True,text=True)\nassert r.returncode==0, r.stderr[-400:]"
+  },
+  {
+    "id": "refactor-parsing",
+    "kind": "refactor",
+    "prompt": "Refactor: move the CSV row parsing out of shop/storage.py into a new module shop/parsing.py with a function parse_row(row: dict) -> dict (and move parse_date there too). storage.load_orders must keep its behaviour and use parse_row; keep `from shop.storage import parse_date` working for existing callers. Make dates like 2026-1-5 parse too. All tests must pass.",
+    "check": "from shop.parsing import parse_row, parse_date\nfrom shop.storage import load_orders, parse_date as pd2\nfrom datetime import date\no=load_orders('data/orders.csv')\nassert len(o)==5 and o[0]['date']==date(2026,1,5) and o[3]['qty']==40\nr=parse_row({'id':'9','sku':'X','qty':'2','price':'1.5','date':'2026-04-01'})\nassert r['id']==9 and r['price']==1.5\nimport inspect, shop.storage\nassert 'parse_row' in inspect.getsource(shop.storage.load_orders)\nimport subprocess,sys\nr=subprocess.run([sys.executable,'-m','unittest','discover','-s','tests','-t','.','-q'],capture_output=True,text=True)\nassert r.returncode==0, r.stderr[-400:]"
+  }
+]

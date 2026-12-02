@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "bugfix-dates",
+  "kind": "bug, known cause",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.5251582,
+  "by_model": {
+   "opus": {
+    "tokens": 159356,
+    "output": 858,
+    "cost": 0.5251582
+   }
+  },
+  "turns": 3,
+  "wall_s": 12.2,
+  "is_error": false,
+  "at": "2026-12-02T20:45:04"
+ },
+ "result": "`python3 -m shop.cli report` now runs without crashing, and the tests pass.\n\n- **The fix (`shop/storage.py`):** `parse_date` used to read the month and day at fixed character positions, so it only worked when both had two digits. It now splits the text on `-` and turns each part into a number. That handles both `2026-01-17` and `2026-1-5`.\n- **The test (`tests/test_storage.py`):** I added `test_unpadded`, which checks `2026-1-5`, `2026-2-21` and `2026-11-3`.\n\nBoth tests pass with `python3 -m unittest discover -s tests -t .`. The report prints totals by product (APL 4, BAN 18, CHR 40), revenue of 10.5 and \"Report complete.\"\n\nI haven't committed anything.",
+ "diffstat": " shop/storage.py       | 4 ++--\n tests/test_storage.py | 5 +++++\n 2 files changed, 7 insertions(+), 2 deletions(-)\n"
+}
