@@ -109,11 +109,11 @@ So a two-request typo fix handed off from a short conversation shows as costing 
 
 **Per time it acts**, on the same sessions (`bench/per_run.py`; runs that lost money are counted):
 
-| What it did | Times | Saved money | Average, net | Of what those runs cost without it |
+| What it did | Times | Saved money | Average saved, net | With the router, those runs cost |
 | --- | --- | --- | --- | --- |
-| Handed work to a router helper (real past runs, priced the new way) | 13 | 11 | +$0.64 | 42% less |
-| Started a subagent a tier lower (replay) | 10 | 10 | +$7.22 | 31% less |
-| Kept the cache through a wait (replay) | 259 | 100 | +$1.51 | 52% less |
+| Handed work to a router helper (real past runs, priced the new way) | 13 | 11 | $0.64 | 42% less than without it |
+| Started a subagent a tier lower (replay) | 10 | 10 | $7.22 | 31% less than without it |
+| Kept the cache through a wait (replay) | 259 | 100 | $1.51 | 52% less than without it |
 
 The keeper's median wait loses a few cents, because most long waits end after its allowance is used up; the 100 that end in time save about $4.50 each, which is where the average comes from.
 

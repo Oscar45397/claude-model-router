@@ -212,7 +212,7 @@ def line(name, nets, basis=None):
     text = (f"{name}: {len(nets)} runs · avg ${statistics.mean(nets):+.2f} a run · median ${statistics.median(nets):+.2f} · "
             f"{won} of {len(nets)} saved money · total ${sum(nets):+,.2f}")
     if basis:
-        text += f" ({sum(nets) / basis:+.0%} of what those runs cost without it)"
+        text += f" (with the router those runs cost {abs(sum(nets)) / basis:.0%} {'less' if sum(nets) >= 0 else 'more'} than without it)"
     print(text)
 
 
