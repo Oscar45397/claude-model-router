@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "test-suite",
+  "kind": "full test suite + fixes",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.5443924,
+  "by_model": {
+   "opus": {
+    "tokens": 298888,
+    "output": 6129,
+    "cost": 0.5443924
+   }
+  },
+  "turns": 5,
+  "wall_s": 52.8,
+  "is_error": false,
+  "at": "2026-12-02T20:51:41"
+ },
+ "result": "I wrote the four test files and fixed three bugs in `shop/`. All 44 tests pass with `python3 -m unittest discover -s tests -t .`, and `python3 -m shop.cli report` now works.\n\n**Bugs fixed:**\n1. **`report` crashed** (`shop/storage.py`): `parse_date` cut the date string at fixed character positions, so dates without leading zeros in `data/orders.csv` (like `2026-1-5`) raised `ValueError`. It now splits on `-`, so `2026-1-5` and `2026-01-05` both work. Dates that aren't three dash-separated parts raise a clear `ValueError`.\n2. **Negative removals added stock** (`shop/inventory.py`): `Inventory.remove(\"APL\", -3)` quietly increased the count. It now raises `ValueError` for a quantity of zero or less, the same as `add` already does.\n3. **Typo**: \"recieve\" is now \"receive\" in the CLI's empty-orders message (`shop/cli.py`) and in `README.md`.\n\nThe report now prints:\n```\nAPL: 4\nBAN: 18\nCHR: 40\nRevenue: 10.5\nReport complete.\n```\n\n**Tests:**\n- **`tests/test_inventory.py`**: adding, removing, and `count`/`low_stock`. Error cases include zero or negative quantities, taking out more than is in stock, and removing a product that was never added.\n- **`tests/test_storage.py`** (expanded from the one existing test):\n  - `parse_date` with and without leading zeros, plus badly formatted and impossible dates.\n  - `load_orders` with good files, header-only files, a missing file and bad values.\n  - `calc_totl` (total revenue) rounding, and `totals_by_sku` (quantity per product).\n- **`tests/test_stats.py`**: `mean` on whole numbers, decimals and generators, and empty input raising an error.\n- **`tests/test_cli.py`**: the exact report output (including sorting and the empty-file message), command-line argument handling (`report`, unknown commands, no arguments), and a full run from the project root.\n\nI did all of this myself without helpers, and nothing is committed.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           |  2 +-\n shop/inventory.py     |  2 ++\n shop/storage.py       |  7 ++--\n tests/test_storage.py | 90 ++++++++++++++++++++++++++++++++++++++++++++++++++-\n 5 files changed, 98 insertions(+), 5 deletions(-)\n"
+}

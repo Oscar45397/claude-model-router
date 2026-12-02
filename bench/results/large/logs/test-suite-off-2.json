@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "test-suite",
+  "kind": "full test suite + fixes",
+  "arm": "off",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.6163472,
+  "by_model": {
+   "opus": {
+    "tokens": 381154,
+    "output": 8498,
+    "cost": 0.6163472
+   }
+  },
+  "turns": 6,
+  "wall_s": 73.2,
+  "is_error": false,
+  "at": "2026-12-02T20:53:48"
+ },
+ "result": "I've written the four test files (65 tests in total) and fixed three bugs in `shop/`. All tests now pass, and `python3 -m shop.cli report` runs cleanly:\n\n```\nAPL: 4\nBAN: 18\nCHR: 40\nRevenue: 10.5\nReport complete.\n```\n\nI also ran the new tests against the original `shop/` code: 14 of them fail there, so they do catch each of the bugs below.\n\n**Bugs fixed:**\n1. **`shop/storage.py` `parse_date`** crashed the report. It read the date from fixed character positions, so the unpadded dates in `data/orders.csv` (like `2026-1-5`) raised `ValueError: invalid literal for int(): '1-'`. It now splits on `-`. It also now rejects malformed input such as `2026/01/05` or `2026-01-05-01`, which it used to accept by silently reading only part of the string.\n2. **`shop/inventory.py` `Inventory.remove`** accepted zero or negative quantities. `remove(\"APL\", -3)` actually *added* 3 units to stock. It now raises `ValueError`, the same as `add` does.\n3. **`shop/cli.py`**: the empty-report message said \"No orders to recieve.\" and now says \"receive\".\n\n**What the tests cover:**\n- **`tests/test_inventory.py`**: adding, removing, counting and low-stock listing, including removing exactly the stock on hand, unknown SKUs, zero and negative amounts, the low-stock cutoff, and an empty inventory.\n- **`tests/test_storage.py`**: padded and unpadded dates, leap days, impossible dates and malformed strings. Loading orders is tested with empty files, a missing file, bad values and a missing column. Revenue totals are checked for rounding to cents.\n- **`tests/test_stats.py`**: lists, tuples, generators, negative numbers, empty input and non-numeric input.\n- **`tests/test_cli.py`**: the exact report output, an empty orders file, a missing file, the command dispatch in `main` including its usage message, and `python3 -m shop.cli report` run as a real subprocess.\n\n`tests/test_storage.py` already existed with one test; I replaced it and kept that test.\n\nI left two spellings alone. `calc_totl` is a public function name, so renaming it could break callers. `README.md` also says \"recieve\", but it's outside `shop/`. Nothing is committed yet.",
+ "diffstat": " shop/cli.py           |   2 +-\n shop/inventory.py     |   2 +\n shop/storage.py       |   9 ++--\n tests/test_storage.py | 123 +++++++++++++++++++++++++++++++++++++++++++++++++-\n 4 files changed, 131 insertions(+), 5 deletions(-)\n"
+}

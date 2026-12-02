@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "test-suite",
+  "kind": "full test suite + fixes",
+  "arm": "on",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.5543092,
+  "by_model": {
+   "opus": {
+    "tokens": 299989,
+    "output": 6497,
+    "cost": 0.5543092
+   }
+  },
+  "turns": 5,
+  "wall_s": 55.1,
+  "is_error": false,
+  "at": "2026-12-02T20:53:29"
+ },
+ "result": "I wrote a test file for each module in `shop/` and fixed three bugs. All 45 tests pass with `python3 -m unittest discover -s tests -t .`, and `python3 -m shop.cli report` now runs:\n\n```\nAPL: 4\nBAN: 18\nCHR: 40\nRevenue: 10.5\nReport complete.\n```\n\n**Bugs fixed**\n1. **`shop/storage.py` \u2013 `parse_date`** read the date at fixed character positions, so it broke on dates without leading zeros like `2026-1-5`. Those dates are in `data/orders.csv`, which is why `report` crashed. It now splits on `-`, trims surrounding spaces, and raises `ValueError` for anything that isn't three parts.\n2. **`shop/inventory.py` \u2013 `Inventory.remove`** accepted a zero or negative quantity, so removing `-3` actually added 3 to stock. It now raises `ValueError` the same way `add` does.\n3. **Typo:** \"recieve\" \u2192 \"receive\" in the CLI's empty-orders message (`shop/cli.py`) and in `README.md`.\n\n**Tests**\n- **`tests/test_inventory.py`:**\n  - adding stock, including zero and negative amounts\n  - partial and full removal (a fully removed item disappears from the stock list)\n  - `OutOfStock` for too many or unknown items, with stock left unchanged\n  - `low_stock` with the default and custom limits, and with nothing in stock\n- **`tests/test_storage.py`** (I extended the existing one-test file):\n  - dates with and without leading zeros, surrounding spaces, badly formatted and impossible dates\n  - `load_orders` value types, a header-only file, an empty file, a missing file, a non-numeric quantity, a missing column, and the real `data/orders.csv`\n  - `calc_totl` with no orders, a normal total, and rounding\n  - `totals_by_sku` with no orders and with grouping\n- **`tests/test_stats.py`:** `mean` with lists, one value, floats and negatives, a generator input, and `ValueError` on empty input.\n- **`tests/test_cli.py`:**\n  - the message text\n  - `report` against the project data, its SKU ordering, no orders, a missing file, and the default path\n  - `main` with the `report` command, extra arguments, no arguments, an unknown command, and falling back to `sys.argv`\n\nNothing has been committed.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           |  2 +-\n shop/inventory.py     |  2 ++\n shop/storage.py       |  7 ++--\n tests/test_storage.py | 95 ++++++++++++++++++++++++++++++++++++++++++++++++++-\n 5 files changed, 103 insertions(+), 5 deletions(-)\n"
+}

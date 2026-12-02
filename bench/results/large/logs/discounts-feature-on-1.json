@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "discounts-feature",
+  "kind": "feature across modules",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.45039940000000006,
+  "by_model": {
+   "opus": {
+    "tokens": 168908,
+    "output": 3708,
+    "cost": 0.45039940000000006
+   }
+  },
+  "turns": 3,
+  "wall_s": 31.9,
+  "is_error": false,
+  "at": "2026-12-02T20:51:56"
+ },
+ "result": "The discount codes work, and all 11 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n- **Date crash fixed:** the report failed because some dates in `data/orders.csv` aren't zero-padded, like `2026-1-5`. `parse_date` in `shop/storage.py` now reads both forms, and I added a test for the unpadded one in `tests/test_storage.py`.\n- **Discount data:** `data/discounts.csv` holds the two codes, SAVE10 and BULK25.\n- **New module:** `shop/discounts.py` has `load_discounts(path)` and `apply_discount(order, discount)`.\n- **New flag:** `shop/cli.py` takes `report --discount CODE`. I ran it on the real data:\n  - `report`: Revenue 10.5\n  - `report --discount BULK25`: Revenue 8.75 (only the 12-banana and 40-cherry orders meet the minimum of 10)\n  - `report --discount X`: prints `Unknown discount code: X` and exits with status 1\n\n  `main()` also takes optional paths for the orders and discounts files, which lets the tests run from any folder.\n- **Tests:** `tests/test_discounts.py` covers loading, discounts above and below the minimum quantity, rounding, and the flag, including the unknown code.\n- **README:** there's a new Discounts section explaining the flag.\n\nI did everything myself; no helpers were used. Nothing is committed yet.",
+ "diffstat": " README.md             | 11 +++++++++++\n shop/cli.py           | 31 ++++++++++++++++++++++++-------\n shop/storage.py       |  4 ++--\n tests/test_storage.py |  3 +++\n 4 files changed, 40 insertions(+), 9 deletions(-)\n"
+}

@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "todo-batch",
+  "kind": "8 independent items",
+  "arm": "off",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4457653999999999,
+  "by_model": {
+   "opus": {
+    "tokens": 297360,
+    "output": 3235,
+    "cost": 0.4457653999999999
+   }
+  },
+  "turns": 5,
+  "wall_s": 29.3,
+  "is_error": false,
+  "at": "2026-12-02T20:52:51"
+ },
+ "result": "I finished all 8 items. All 16 tests pass with `python3 -m unittest discover -s tests -t .`, and I ran each CLI command to check its output.\n\n1. **Spelling:** \"recieve\" is now \"receive\" in `README.md` and in the empty-orders message in `shop/cli.py`.\n2. **Rename:** `calc_totl` is now `calc_total` in `shop/storage.py` and `shop/cli.py`. A search finds no leftover uses of either old name.\n3. **Date fix:** `parse_date` now splits on `-`, so dates without leading zeros like `2026-1-5` work. `report` no longer crashes and prints the totals and revenue (10.5). I added a test for this case to `tests/test_storage.py`.\n4. **`median`:** added to `shop/stats.py`. With an even number of values it returns the average of the middle two, and it raises `ValueError` on empty input.\n5. **`Inventory.remove`:** raises `ValueError` when the quantity is 0 or negative, and leaves the stock unchanged.\n6. **`report --json`:** prints `{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}`. With no orders it prints empty totals and a revenue of 0 instead of the \"No orders\" message.\n7. **`skus`:** `python3 -m shop.cli skus` prints APL, BAN and CHR, one per line. I also updated the usage line to list both commands.\n8. **Tests:** `tests/test_stats.py` has 7 tests (`median` and `mean`) and `tests/test_inventory.py` has 7.\n\nThe changes are not committed.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           | 28 ++++++++++++++++++++++------\n shop/inventory.py     |  2 ++\n shop/stats.py         | 11 +++++++++++\n shop/storage.py       |  6 +++---\n tests/test_storage.py |  3 +++\n 6 files changed, 42 insertions(+), 10 deletions(-)\n"
+}

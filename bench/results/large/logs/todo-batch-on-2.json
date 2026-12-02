@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "todo-batch",
+  "kind": "8 independent items",
+  "arm": "on",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.49316399999999994,
+  "by_model": {
+   "opus": {
+    "tokens": 363357,
+    "output": 3587,
+    "cost": 0.49316399999999994
+   }
+  },
+  "turns": 6,
+  "wall_s": 37.7,
+  "is_error": false,
+  "at": "2026-12-02T20:52:34"
+ },
+ "result": "All 8 items are done and the full test suite passes (12 tests). Nothing is committed yet.\n\n1. **Spelling:** \"recieve\" is now \"receive\" in `README.md` and in the empty-report message in `shop/cli.py`. No other copies remain.\n2. **Rename:** `calc_totl` is now `calc_total` in `shop/storage.py` and `shop/cli.py`.\n3. **Date crash:** `parse_date` now splits the date on `-`, so both `2026-01-17` and `2026-1-5` work. `python3 -m shop.cli report` now runs on the real data (revenue 10.5). I added a test for the unpadded case to `tests/test_storage.py`.\n4. **`median(values)`:** added to `shop/stats.py`. For an even number of values it returns the average of the two middle ones, and it raises `ValueError` on empty input.\n5. **`Inventory.remove`:** now raises `ValueError` when qty is 0 or negative, and the stock is left unchanged.\n6. **`report --json`:** prints `{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}`.\n7. **`skus` command:** prints APL, BAN, CHR, sorted, one per line.\n8. **New tests:** `tests/test_stats.py` and `tests/test_inventory.py` have 5 tests each.\n\nI did the work myself rather than using helpers or a script, because the repo is a handful of small files.\n\n**Your call:** `report --json` prints `{\"totals\": {}, \"revenue\": 0}` when there are no orders, instead of the plain-text \"No orders to receive.\" message. I assumed JSON output should always be JSON, but that's a choice you might want to make differently.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           | 23 +++++++++++++++++------\n shop/inventory.py     |  2 ++\n shop/stats.py         | 11 +++++++++++\n shop/storage.py       |  6 +++---\n tests/test_storage.py |  3 +++\n 6 files changed, 37 insertions(+), 10 deletions(-)\n"
+}

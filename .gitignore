@@ -4,3 +4,6 @@
 *.log
 *~
 *.swp
+# Verdicts over your own past briefs: they name what you worked on, so they stay on this machine.
+bench/results/classify_history.jsonl
+__pycache__/

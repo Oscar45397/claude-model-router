@@ -4,7 +4,10 @@ import type { On } from 'claude-code'
 
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
-import { delegationSection } from '../hooks/helpers'
+import { NEEDS_MODEL, briefingText, leadNoteText, loweredText, reminderText } from '../hooks/helpers'
+import type { NoteInput } from '../hooks/helpers'
+import { breakEvenSteps, handOffUsd, leadStepUsd, leadWouldPayUsd, rewriteUsd } from '../hooks/economics'
+import { KEEP_MIN_TOKENS, KEEP_SURE_MAX, isCacheHit, keepFor, marginMs } from '../hooks/keeper'
 import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel, withMcpAllow } from '../hooks/gemini'
 import { kindByRules } from '../hooks/kinds'
 import { NOT_EXHAUSTED, isCriticalByRules, isGoogleOut, isQuotaText, markGoogle, outUntil, readExhausted } from '../hooks/fallback'
@@ -78,6 +81,18 @@ type Seen = {
   python: boolean
   /** What `agy mcp list` prints. */
   mcpList?: string
+  /** Tokens the engine reports in the lead's conversation, and what one of its own requests reads from the cache. */
+  context: number
+  leadRead: number
+  /** The lead's prompt cache as the engine reports it; null before its first response. */
+  cache: { expiresAt: number; ttl: '5m' | '1h' } | null
+  /** What each prompt carried for the model beside its text. */
+  contexts: string[][]
+  /** The cache keeper's requests, and what each reads from the cache (the whole conversation unless set). */
+  forks: string[]
+  forkRead: number | null
+  /** What a compaction leaves of the conversation. */
+  tokensAfter: number
 }
 
 const BY_HAND = {
@@ -119,6 +134,13 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
     agyStdout: '',
     ran: [],
     python: false,
+    context: 0,
+    leadRead: 15_000,
+    cache: null,
+    contexts: [],
+    forks: [],
+    forkRead: null,
+    tokensAfter: 30_000,
   }
   let agents = 0
   mock.store(on, { settings: SETTINGS, ...stored })
@@ -168,8 +190,30 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
   })
   on('prompt.submit', (_, e) => {
     if (e.origin.kind === 'plugin') seen.prompts.push(e.text)
-    return { text: e.text }
+    seen.contexts.push([...(e.context ?? [])])
+    return { text: e.text, context: e.context }
   })
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { tokens: seen.context, window: 1_000_000 },
+      rateLimits: [],
+      ...(seen.cache ? { promptCache: { isWarm: clock.now() < seen.cache.expiresAt, expiresAt: seen.cache.expiresAt, ttl: seen.cache.ttl } } : {}),
+    },
+  }))
+  on('model.fork', (_, e) => {
+    seen.forks.push(e.prompt)
+    const read = seen.forkRead ?? seen.context
+    return {
+      value: {
+        isAnswered: true as const,
+        text: 'ok',
+        usage: { input_tokens: 40, output_tokens: 5, cache_read_input_tokens: read, cache_creation_input_tokens: seen.context - read },
+      },
+    }
+  })
+  on('session.compact', () => ({ messages: [{ role: 'user' as const, text: 'summary of the conversation so far', toolUses: [] }], tokensBefore: seen.context, tokensAfter: seen.tokensAfter }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/test' : undefined }))
   on('session.id', () => ({ value: seen.sessionId }))
   on('session.cwd', () => ({ value: '/home/test/projects/demo' }))
@@ -221,7 +265,7 @@ function engine(on: On, lead = OPUS, reply = 'haiku | one-line edit', stored: Re
       usage: {
         input_tokens: seen.stepInput,
         output_tokens: 400,
-        cache_read_input_tokens: 15_000,
+        cache_read_input_tokens: e.agentId === undefined ? seen.leadRead : 15_000,
         cache_creation_input_tokens: 0,
         ...seen.cacheWrite,
         model: e.model,
@@ -408,6 +452,59 @@ const compose = ($: Engine, model: string, tools: string[]) =>
 
 const lastSpawn = (seen: Seen): Spawned | undefined => seen.spawns[seen.spawns.length - 1]
 
+/** What the router tells the lead beside the person's next prompt, with `context` tokens in its conversation. */
+async function notesAt($: Engine, seen: Seen, context: number, text = 'Carry on with the next part'): Promise<string> {
+  seen.context = context
+  const before = seen.contexts.length
+  await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+  return seen.contexts.slice(before).flat().join('\n')
+}
+
+/** One request of the lead's own, leaving `context` tokens in its conversation. */
+async function leadStep($: Engine, seen: Seen, context: number): Promise<void> {
+  seen.leadRead = context
+  seen.context = context
+  turns += 1
+  const stream = $.turn.step({ turnId: `lead-step-${turns}`, index: 0, model: seen.lead, messageCount: 2 })
+  for await (const _ of stream) {
+    // the stand-in yields no chunks
+  }
+  await stream.result
+}
+
+/** The lead starts a general-purpose subagent and names a model for it; resolves the Agent call's id. */
+async function spawnNamed($: Engine, lead: string, model: string, prompt: string): Promise<string> {
+  calls += 1
+  const tool_use_id = `call-${calls}`
+  const result = await $.agent.spawn({
+    tool_use_id,
+    subagentType: 'general-purpose',
+    prompt,
+    description: prompt.slice(0, 30),
+    provider: { plugin: 'engine', tier: 'core' },
+    model,
+    parentModel: lead,
+    background: true,
+    fork: false,
+  })
+  if (result.deny !== undefined || result.agentId === undefined) throw new Error('spawn refused')
+  return tool_use_id
+}
+
+const NOTE: NoteInput = {
+  lead: 'opus',
+  leadModel: OPUS,
+  context: 100_000,
+  write: 2,
+  isBackground: true,
+  canDelegate: true,
+  upTo: null,
+  advisor: null,
+  geminiLine: null,
+  sortsGeneral: true,
+  sortsNamed: true,
+}
+
 describe('setting up the lead', () => {
   test('registers Haiku, Sonnet and expert helpers that run in the background', async ($, on) => {
     const seen = engine(on)
@@ -422,39 +519,107 @@ describe('setting up the lead', () => {
     ])
   })
 
-  test('tells an Opus lead to delegate to both helpers', async ($, on) => {
-    engine(on)
+  test('the system prompt is left alone, whatever the lead and however long its conversation', async ($, on) => {
+    const seen = engine(on)
     await start($)
-    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
-    const section = sections.find(s => s.id === 'model-router:delegation')
-
-    expect(section?.scope).toBe('session')
-    expect(section?.text).toContain(QUICK)
-    expect(section?.text).toContain(WORKER)
-    expect(section?.text).toContain('about 40x cheaper')
+    seen.context = 400_000
+    for (const model of [OPUS, SONNET, 'claude-haiku-5-5']) {
+      const { sections } = await compose($, model, ['Agent', 'Edit'])
+      expect(sections.map(s => s.id)).toEqual(['intro'])
+    }
   })
 
-  test('a Sonnet lead gets only the Haiku helper; a Haiku lead or no Agent tool gets only the stronger-model note', async ($, on) => {
-    engine(on)
+  test('an Opus lead with a short conversation is told nothing about helpers, only once how to ask for a stronger model', async ($, on) => {
+    const seen = engine(on)
     await start($)
-    const onSonnet = await compose($, SONNET, ['Agent'])
-    const text = onSonnet.sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    const first = await notesAt($, seen, 20_000)
+    expect(first).not.toContain(QUICK)
+    expect(first).not.toContain(WORKER)
+    expect(first).toContain('Stronger model suggested')
+    expect(await notesAt($, seen, 40_000)).toBe('')
+  })
+
+  test('a Fable lead with a short conversation gets no note at all', async ($, on) => {
+    const seen = engine(on, 'claude-fable-5-2')
+    await start($)
+    expect(await notesAt($, seen, 20_000)).toBe('')
+    expect(seen.contexts).toEqual([[]])
+  })
+
+  test('once its conversation is long, an Opus lead is briefed on both helpers beside its prompt, once', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    expect(await notesAt($, seen, 60_000)).not.toContain(WORKER)
+    const text = await notesAt($, seen, 150_000)
+    expect(text).toContain(QUICK)
+    expect(text).toContain(WORKER)
+    expect(text).toContain('about 150k tokens')
+    expect(text).toContain('about $0.030 a request on Opus')
+    expect(text).toContain('Needs <model>: <reason>')
+    expect(await notesAt($, seen, 170_000)).toBe('')
+  })
+
+  test('the briefing also comes in the middle of a turn, on a tool result, when the conversation grows long there', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await leadStep($, seen, 40_000)
+    const early = await $.tool.call({ tool: 'Bash', command: 'ls' })
+    expect(early.context ?? []).toEqual([])
+    await leadStep($, seen, 130_000)
+    const [one, two] = await Promise.all([$.tool.call({ tool: 'Bash', command: 'ls' }), $.tool.call({ tool: 'Bash', command: 'ls' })])
+    const told = [...(one.context ?? []), ...(two.context ?? [])]
+    expect(told.length).toBe(1)
+    expect(told[0]).toContain(WORKER)
+    expect((await $.tool.call({ tool: 'Bash', command: 'ls' })).context ?? []).toEqual([])
+  })
+
+  test('the lead is reminded when its conversation has doubled since, and briefed anew after a compaction', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    expect(await notesAt($, seen, 120_000)).toContain(WORKER)
+    expect(await notesAt($, seen, 200_000)).toBe('')
+    const reminder = await notesAt($, seen, 260_000)
+    expect(reminder).toContain('has grown to about 260k tokens')
+    expect(reminder).toContain(WORKER)
+    expect(await notesAt($, seen, 300_000)).toBe('')
+
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user' as const, text: 'summary of the conversation so far', toolUses: [] }] })
+    // The summary is 30K tokens: the first note comes again, and the briefing once the conversation is long again.
+    expect(await notesAt($, seen, 30_000)).toContain('Stronger model suggested')
+    await leadStep($, seen, 130_000)
+    expect(await notesAt($, seen, 130_000)).toContain(WORKER)
+  })
+
+  test('/router at sets where the briefing starts; always briefs from the first prompt', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    const set = await $.command.run({ command: 'router', args: 'at 50k', ...BY_HAND })
+    expect(set.text).toContain('passes 50k tokens')
+    expect(await notesAt($, seen, 40_000)).not.toContain(WORKER)
+    expect(await notesAt($, seen, 60_000)).toContain(WORKER)
+
+    await $.command.run({ command: 'router', args: 'at always', ...BY_HAND })
+    const always = await notesAt($, seen, 60_000)
+    expect(always).toContain(WORKER)
+  })
+
+  test('a Sonnet lead is briefed on the Haiku helper only; a Haiku lead on none; off tells nothing and hides the helpers', async ($, on) => {
+    const seen = engine(on, SONNET)
+    await start($)
+    const text = await notesAt($, seen, 150_000)
     expect(text).toContain(QUICK)
     expect(text).not.toContain(WORKER)
+    expect(text).not.toContain(EXPERT)
+    expect(text).toContain('Stronger model suggested')
 
-    const onHaiku = await compose($, 'claude-haiku-5-5', ['Agent'])
-    const haikuText = onHaiku.sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    seen.lead = 'claude-haiku-5-5'
+    const haikuText = await notesAt($, seen, 150_000)
     expect(haikuText).not.toContain(QUICK)
     expect(haikuText).toContain('Stronger model suggested')
-    const noAgent = await compose($, OPUS, ['Edit'])
-    const noAgentText = noAgent.sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
-    expect(noAgentText).not.toContain(QUICK)
-    expect(noAgentText).toContain('Stronger model suggested')
-    expect(text).not.toContain(EXPERT)
 
+    seen.lead = OPUS
     await $.command.run({ command: 'router', args: 'off', ...BY_HAND })
-    const off = await compose($, OPUS, ['Agent'])
-    expect(off.sections.some(s => s.id === 'model-router:delegation')).toBe(false)
+    expect(await notesAt($, seen, 150_000)).toBe('')
     const offered = await $.agent.offer({
       agent: QUICK,
       description: 'x',
@@ -462,6 +627,264 @@ describe('setting up the lead', () => {
       provider: { plugin: 'model-router', tier: 'user' },
     })
     expect(offered.isOffered).toBe(false)
+  })
+})
+
+describe('what a hand-off is worth', () => {
+  const router = async ($: Engine, args = '') => (await $.command.run({ command: 'router', args, ...BY_HAND })).text ?? ''
+
+  test('a two-request fix handed off from a short conversation costs more than it saves, and /router says so', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    await leadStep($, seen, 20_000)
+    const id = await spawn($, QUICK, 'Fix the typo in README.md')
+    await runHelper($, id, 'claude-haiku-5-5')
+
+    const text = await router($)
+    expect(text).toMatch(/Est\. \$0\.\d+ more than Opus alone: the router cost \$0\.\d+/)
+    expect(text).toMatch(/Haiku +cost \$0\.\d+ more · 1 helper/)
+  })
+
+  test('the same helper is worth more the longer the lead conversation it kept the work out of', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    const totals: number[] = []
+    for (const context of [20_000, 400_000]) {
+      await leadStep($, seen, context)
+      const id = await spawn($, WORKER, 'Add a retry with backoff to the uploader in src/upload.ts and test it')
+      await runHelper($, id, SONNET, { steps: 12 })
+      const record = JSON.parse(seen.files[`/home/test/.claude/model-router/sessions/session-1.json`] ?? '{}')
+      totals.push(record.stats.savedUsd)
+    }
+    const [short = 0, both = 0] = totals
+    const long = both - short
+    expect(long).toBeGreaterThan(short)
+    expect(long).toBeGreaterThan(0.5)
+  })
+
+  test('a sorted general-purpose subagent saves the price difference on its own tokens, with no hand-off charged', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | feature | normal | small feature')
+    const spawn = spawnFor(seen)
+    await start($)
+    const id = await spawn($, 'general-purpose', 'Add a --verbose flag to cli.ts and cover it with a test')
+    await runHelper($, id, SONNET, { steps: 1 })
+
+    const record = JSON.parse(seen.files[`/home/test/.claude/model-router/sessions/session-1.json`] ?? '{}')
+    const step = { input_tokens: 2_000, output_tokens: 400, cache_read_input_tokens: 15_000, cache_creation_input_tokens: 0 }
+    const classifier = costOf({ input_tokens: 400, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, 'haiku')
+    expect(Math.abs(record.stats.savedUsd - (costOf(step, OPUS) - costOf(step, SONNET) - classifier))).toBeLessThan(0.000001)
+  })
+})
+
+describe('general-purpose subagents the lead names a model for', () => {
+  const ROUTINE = 'sonnet | feature | normal | small feature'
+
+  test('are sorted too: a routine brief named Opus runs on Sonnet, and the lead reads why on the Agent call', async ($, on) => {
+    const seen = engine(on, OPUS, ROUTINE)
+    await start($)
+    const call = await spawnNamed($, OPUS, 'opus', 'Add a --verbose flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+    expect(seen.logs.some(l => l.includes('Sonnet helper') && l.includes('not the Opus the lead named'))).toBe(true)
+
+    const ran = await $.tool.call({ tool: 'Agent', tool_use_id: call } as Parameters<Engine['tool']['call']>[0])
+    expect((ran.context ?? []).join('\n')).toContain('runs on Sonnet instead of the Opus you named')
+    const status = await $.command.run({ command: 'router', args: 'status', ...BY_HAND })
+    expect(status.text).toContain('1 started below the model the lead named')
+  })
+
+  test('a Fable lead that names Opus for a routine brief gets Sonnet; a stuck one moves up no further than Opus', async ($, on) => {
+    const seen = engine(on, 'claude-fable-5-2', ROUTINE)
+    await start($)
+    await spawnNamed($, 'claude-fable-5-2', 'opus', 'Add a --verbose flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+    await runHelper($, 'agent-1', SONNET, { steps: 4, failedFirst: 6 })
+    expect(seen.stepModels.includes('opus')).toBe(true)
+    expect(seen.stepModels.includes('fable')).toBe(false)
+  })
+
+  test('never run above the named model, and a hard brief keeps it', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | debug | normal | unclear failure')
+    await start($)
+    await spawnNamed($, OPUS, 'sonnet', 'Find out why the sync job loses rows under load')
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+    await spawnNamed($, OPUS, 'opus', 'Find out why the sync job loses rows under load')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+  })
+
+  test('keep the named model when the brief says it needs it, when the work is critical, or when the person named a model', async ($, on) => {
+    const seen = engine(on, OPUS, ROUTINE)
+    await start($)
+    await spawnNamed($, OPUS, 'opus', 'Needs opus: the retry logic has subtle ordering.\nAdd a --verbose flag to cli.ts')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+
+    seen.reply = 'sonnet | feature | critical | touches payments'
+    await spawnNamed($, OPUS, 'opus', 'Add a refund flag to the payments CLI')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+
+    seen.reply = ROUTINE
+    await leadTurn($, 'Use Opus for this one: add the flag to cli.ts')
+    await spawnNamed($, OPUS, 'opus', 'Add a --quiet flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+
+    await leadTurn($, 'Now the docs')
+    await spawnNamed($, OPUS, 'opus', 'Add a --json flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+  })
+
+  test('once the person says which model subagents run on, named models stand for the rest of the session', async ($, on) => {
+    const seen = engine(on, OPUS, ROUTINE)
+    await start($)
+    await leadTurn($, 'From now on run every subagent on Opus')
+    await leadTurn($, 'Add the flags')
+    await spawnNamed($, OPUS, 'opus', 'Add a --quiet flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+  })
+
+  test('/router named off leaves named models alone; unnamed ones are still sorted', async ($, on) => {
+    const seen = engine(on, OPUS, ROUTINE)
+    const spawn = spawnFor(seen)
+    await start($)
+    const off = await $.command.run({ command: 'router', args: 'named off', ...BY_HAND })
+    expect(off.text).toContain('runs on that model')
+    await spawnNamed($, OPUS, 'opus', 'Add a --verbose flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+    await spawn($, 'general-purpose', 'Add a --quiet flag to cli.ts and cover it with a test')
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+  })
+})
+
+describe('the cache keeper', () => {
+  const HOUR = 60 * 60 * 1000
+  const router = async ($: Engine, args = '') => (await $.command.run({ command: 'router', args, ...BY_HAND })).text ?? ''
+  /** The lead's last request, 300K tokens behind it, on the one-hour cache; then its turn ends. */
+  async function idleLead($: Engine, seen: Seen, context = 300_000): Promise<void> {
+    await leadTurn($, 'Build the importer')
+    seen.cache = { expiresAt: clock.now() + HOUR, ttl: '1h' }
+    await leadStep($, seen, context)
+  }
+
+  test('pieces: whom a ping is for, and when none is made', () => {
+    const wait = { context: 300_000, isSure: false, sure: 0, user: 0, userMax: 3 }
+    expect(keepFor(wait)).toBe('user')
+    expect(keepFor({ ...wait, user: 3 })).toBeNull()
+    expect(keepFor({ ...wait, user: 3, isSure: true })).toBe('sure')
+    expect(keepFor({ ...wait, isSure: true, sure: KEEP_SURE_MAX })).toBeNull()
+    expect(keepFor({ ...wait, userMax: 0, isSure: true })).toBeNull()
+    expect(keepFor({ ...wait, context: KEEP_MIN_TOKENS - 1 })).toBeNull()
+    expect(marginMs(HOUR)).toBe(120_000)
+    expect(marginMs(5 * 60_000)).toBe(45_000)
+    expect(isCacheHit(290_000, 300_000)).toBe(true)
+    expect(isCacheHit(2_000, 300_000)).toBe(false)
+  })
+
+  test('while a helper still runs, the cache is read shortly before it would lapse, hour after hour', async ($, on) => {
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
+    await start($)
+    await idleLead($, seen)
+    await spawn($, WORKER, 'Port the importer to the new schema in src/import.ts')
+
+    await clock.advance(HOUR - 180_000)
+    expect(seen.forks.length).toBe(0)
+    await clock.advance(120_000)
+    expect(seen.forks.length).toBe(1)
+    expect(seen.logs.some(l => l.includes('read the prompt cache to keep it from lapsing') && l.includes('helpers are still running'))).toBe(true)
+    await clock.advance(5 * HOUR)
+    expect(seen.forks.length).toBe(6)
+  })
+
+  test('waiting on the person, it reads the cache three times and then lets it lapse', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await idleLead($, seen)
+
+    await clock.advance(HOUR)
+    expect(seen.forks.length).toBe(1)
+    expect(seen.logs.some(l => l.includes('in case you come back soon'))).toBe(true)
+    await clock.advance(10 * HOUR)
+    expect(seen.forks.length).toBe(3)
+  })
+
+  test('a request that comes back to a warm cache counts the re-write it avoided, less the pings', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await idleLead($, seen)
+    await clock.advance(1.5 * HOUR)
+    expect(seen.forks.length).toBe(1)
+
+    await leadStep($, seen, 300_000)
+    const text = await router($)
+    // 300K tokens read at $0.20 instead of written at $8 a million: $2.34, for one read of them at $0.06.
+    expect(text).toContain('Prompt cache kept warm: 1 ping · 1 re-write of the conversation avoided (~$2.34)')
+    expect(text).toMatch(/Est\. saved \$2\.28 net/)
+    expect(seen.logs.some(l => l.includes('kept the prompt cache through the wait'))).toBe(true)
+  })
+
+  test('a request that comes back before the cache would have lapsed owes the keeper nothing', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await idleLead($, seen)
+    await clock.advance(20 * 60_000)
+    seen.cache = { expiresAt: clock.now() + HOUR, ttl: '1h' }
+    await leadStep($, seen, 300_000)
+    await clock.advance(45 * 60_000)
+    expect(seen.forks.length).toBe(0)
+    expect(await router($)).not.toContain('Prompt cache kept warm')
+  })
+
+  test('nothing is read for a short conversation, with /router warm off, or once the cache has lapsed', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await idleLead($, seen, 20_000)
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(0)
+
+    expect(await router($, 'warm off')).toContain('Cache keeper off')
+    await idleLead($, seen)
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(0)
+
+    expect(await router($, 'warm 1')).toContain('up to 1 time in a row')
+    await idleLead($, seen)
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(1)
+    expect(await router($)).toContain('Prompt cache kept warm: 1 ping · no re-write avoided yet')
+  })
+
+  test('a ping the cache did not serve turns the keeper off for the session, and says so', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    seen.forkRead = 0
+    await idleLead($, seen)
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(1)
+    expect(seen.logs.some(l => l.includes('was not served from the prompt cache') && l.includes('off for the rest of this session'))).toBe(true)
+
+    seen.forkRead = 300_000
+    await idleLead($, seen)
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(1)
+  })
+
+  test('after a switch to another model there is nothing of its to keep', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await idleLead($, seen)
+    seen.lead = SONNET
+    await clock.advance(3 * HOUR)
+    expect(seen.forks.length).toBe(0)
+  })
+
+  test('on the five-minute cache it keeps to the same allowance', async ($, on) => {
+    const seen = engine(on)
+    await start($)
+    await leadTurn($, 'Build the importer')
+    seen.cache = { expiresAt: clock.now() + 5 * 60_000, ttl: '5m' }
+    await leadStep($, seen, 300_000)
+    await clock.advance(HOUR)
+    expect(seen.forks.length).toBe(3)
   })
 })
 
@@ -667,10 +1090,12 @@ describe('learning from helpers that struggle', () => {
 
 describe('what the person sees', () => {
   test('the band counts helpers and savings on every surface', async ($, on) => {
-    const spawn = spawnFor(engine(on))
+    const seen = engine(on)
+    const spawn = spawnFor(seen)
     await start($)
-    const id = await spawn($, QUICK, 'Fix the typo in README.md')
-    await runHelper($, id, 'claude-haiku-5-5')
+    await leadStep($, seen, 200_000)
+    const id = await spawn($, QUICK, 'Fix the typos listed in docs/typos.md')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6 })
 
     for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
       const ui = await $.ui.mount({
@@ -731,11 +1156,43 @@ describe('pieces', () => {
     expect(classifyByRules('refactor the auth module')?.tier).toBe('opus')
   })
 
-  test('the lead section is fixed text per tier; a Fable lead without the Agent tool gets none', () => {
-    expect(delegationSection('fable', true, null, false)).toBeNull()
-    expect(delegationSection('haiku', true)).not.toContain(QUICK)
-    expect(delegationSection('opus', true)).toBe(delegationSection('opus', true))
-    expect(delegationSection('fable', false)).toContain('about 80x cheaper')
+  test('pieces: the briefing names the helpers a lead can use and from where each pays', () => {
+    const text = briefingText(NOTE) ?? ''
+    expect(text).toContain('Cheaper than doing it yourself from about 2 requests of your own')
+    expect(text).toContain('Cheaper from about 8 requests of your own')
+    expect(briefingText(NOTE)).toBe(briefingText(NOTE))
+    expect(briefingText({ ...NOTE, lead: 'haiku', leadModel: 'claude-haiku-5-5' })).toBeNull()
+    expect(briefingText({ ...NOTE, canDelegate: false })).toBeNull()
+    expect(briefingText({ ...NOTE, sortsNamed: false })).not.toContain('Needs <model>')
+    expect(leadNoteText({ ...NOTE, lead: 'fable', leadModel: 'claude-fable-5-2' })).toBeNull()
+    // Briefed while the conversation is still short (`/router at always`): no token count or price that would read as zero.
+    const early = briefingText({ ...NOTE, context: 0 }) ?? ''
+    expect(early).toContain(WORKER)
+    expect(early).not.toContain('about 0 tokens')
+    expect(early).not.toContain('$0.0000')
+    expect(leadNoteText(NOTE)).toContain('Stronger model suggested')
+    expect(reminderText({ ...NOTE, context: 400_000 })).toContain('about $0.080')
+    expect(reminderText({ ...NOTE, lead: 'haiku', leadModel: 'claude-haiku-5-5' })).toBeNull()
+    expect(loweredText('opus', 'sonnet', 'small feature')).toContain('runs on Sonnet instead of the Opus you named')
+    expect(NEEDS_MODEL.test('Needs opus: the cache layer is subtle\nRefactor it')).toBe(true)
+    expect(NEEDS_MODEL.test('This needs opus-level care')).toBe(false)
+  })
+
+  test('pieces: a hand-off pays later for a short conversation and sooner for a long one, and never for one request', () => {
+    const short = breakEvenSteps('opus', 'sonnet', 30_000) ?? 0
+    const long = breakEvenSteps('opus', 'sonnet', 400_000) ?? 0
+    expect(short).toBeGreaterThan(long)
+    expect(short).toBe(12)
+    expect(breakEvenSteps('opus', 'sonnet', 100_000)).toBe(8)
+    expect(breakEvenSteps('opus', 'haiku', 100_000)).toBe(2)
+    expect(breakEvenSteps('fable', 'sonnet', 100_000)).toBe(5)
+    const near = (a: number, b: number) => expect(Math.abs(a - b)).toBeLessThan(0.00001)
+    near(leadStepUsd('opus', 100_000), 0.048)
+    // A brief, a report and three requests around them, with 100K tokens behind each.
+    near(handOffUsd(OPUS, 100_000, 3), 0.0994)
+    // The lead would have re-read its 200K conversation plus the 10K the work had added, written 3K new and 400 out.
+    near(leadWouldPayUsd(OPUS, 200_000, 10_000, 3_000, 400), 0.042 + 0.024 + 0.008)
+    near(rewriteUsd(OPUS, 300_000), 2.4)
   })
 
   test('a Haiku step costs far less than the same step on Opus', () => {
@@ -788,7 +1245,7 @@ describe('the expert above the lead', () => {
     const seen = engine(on, SONNET)
     await start($)
     await $.command.run({ command: 'router', args: 'up opus', ...BY_HAND })
-    const text = (await compose($, SONNET, ['Agent'])).sections.find(s => s.id === 'model-router:delegation')?.text
+    const text = await notesAt($, seen, 5_000)
     expect(text).toContain(EXPERT)
     expect(text).toContain('Why expert:')
     const provider = { plugin: 'model-router', tier: 'user' } as const
@@ -1250,15 +1707,16 @@ describe('/router summary', () => {
     const seen = engine(on)
     const spawn = spawnFor(seen)
     await start($)
-    const id = await spawn($, QUICK, 'Fix the typo in README.md')
-    await runHelper($, id, 'claude-haiku-5-5')
+    await leadStep($, seen, 200_000)
+    const id = await spawn($, QUICK, 'Fix the typos listed in docs/typos.md')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6 })
     const text = await router($, '')
 
     expect(text).toContain('Helpers this session: 1 started')
-    expect(text).toMatch(/Est\. saved \$0\.\d+: helpers cost \$0\.\d+ where Opus would have cost ~\$0\.\d+/)
+    expect(text).toMatch(/Est\. saved \$0\.\d+ net: the router cost \$0\.\d+ \(helpers, hand-offs, its own calls\) where Opus alone would have spent ~\$0\.\d+/)
     expect(text).toContain('Where the savings went')
     expect(text).toMatch(/Haiku +█+ +100% +saved \$0\.\d+ · 1 helper · ~\d+k tokens/)
-    expect(text).toContain('Helpers on (Opus lead) · expert off · advisor off · effort balanced')
+    expect(text).toContain('Helpers on (Opus lead) · briefing from 100k tokens · cache keeper on (3) · expert off · advisor off · effort balanced')
     expect(text).toContain('/router-ask')
     expect(text.split('\n').length).toBeLessThan(15)
   })
@@ -1297,8 +1755,9 @@ describe('/router summary', () => {
     await start($)
     expect(Object.keys(seen.files)).toEqual([])
     await leadTurn($, 'Tidy the docs folder')
-    const id = await spawn($, QUICK, 'Fix the typo in README.md')
-    await runHelper($, id, 'claude-haiku-5-5')
+    await leadStep($, seen, 200_000)
+    const id = await spawn($, QUICK, 'Fix the typos listed in docs/typos.md')
+    await runHelper($, id, 'claude-haiku-5-5', { steps: 6 })
 
     const path = `${SESSIONS}/session-1.json`
     const record = JSON.parse(seen.files[path] ?? '{}')
@@ -1473,11 +1932,11 @@ describe('Gemini helper (Antigravity CLI)', () => {
   })
 
   test('when agy is installed, the lead is told about the Gemini helper', async ($, on) => {
-    engine(on)
+    const seen = engine(on)
     await start($)
     await checked($)
-    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
-    const text = sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    expect(await notesAt($, seen, 20_000)).not.toContain(GEMINI)
+    const text = await notesAt($, seen, 150_000)
     expect(text).toContain(GEMINI)
     expect(text).toContain('Gemini 4 Neon (xhigh)')
     expect(text).toContain('spends none of their Claude usage')
@@ -1514,13 +1973,14 @@ describe('Gemini helper (Antigravity CLI)', () => {
   })
 
   test('/router gemini off hides it from the lead and refuses a spawn', async ($, on) => {
-    engine(on)
+    const seen = engine(on)
     await start($)
     await checked($)
     const off = await $.command.run({ command: 'router', args: 'gemini off', ...BY_HAND })
     expect(off.text).toContain('Gemini helper off')
-    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
-    expect(sections.find(s => s.id === 'model-router:delegation')?.text).not.toContain(GEMINI)
+    const briefed = await notesAt($, seen, 150_000)
+    expect(briefed).toContain(WORKER)
+    expect(briefed).not.toContain(GEMINI)
     const refused = await trySpawn($, OPUS, GEMINI, 'Add a flag')
     expect(refused.deny).toContain('/router gemini on')
   })
@@ -1530,8 +1990,7 @@ describe('Gemini helper (Antigravity CLI)', () => {
     seen.agy = 'missing'
     await start($)
     await checked($)
-    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
-    expect(sections.find(s => s.id === 'model-router:delegation')?.text).not.toContain(GEMINI)
+    expect(await notesAt($, seen, 150_000)).not.toContain(GEMINI)
     expect((await trySpawn($, OPUS, GEMINI, 'Add a flag')).deny).toContain('not set up')
 
     const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
@@ -1557,8 +2016,7 @@ describe('Gemini helper (Antigravity CLI)', () => {
     const seen = engine(on, OPUS, 'haiku | one-line edit', { gemini: { path: '/opt/agy', models: ['gemini-4-hydrogen-high'] } })
     seen.agy = 'slow'
     await start($)
-    const { sections } = await compose($, OPUS, ['Agent', 'Edit'])
-    expect(sections.find(s => s.id === 'model-router:delegation')?.text).toContain('Gemini 4 Hydrogen (high)')
+    expect(await notesAt($, seen, 150_000)).toContain('Gemini 4 Hydrogen (high)')
   })
 })
 
@@ -1915,15 +2373,16 @@ describe('the advisor', () => {
   })
 
   test('an Opus lead gets no ask-first button and no ask paragraph; a Sonnet lead gets both', async ($, on) => {
-    engine(on, SONNET, undefined, WITH_ADVISOR)
+    const seen = engine(on, SONNET, undefined, WITH_ADVISOR)
     await start($)
-    const sonnet = await compose($, SONNET, ['Agent', 'Bash'])
-    const text = sonnet.sections.map(s => s.text).join('\n')
+    const text = await notesAt($, seen, 5_000)
     expect(text).toContain(`call ${ASK_TOOL} first: Opus answers`)
     expect(text).toContain('after a real attempt and a question to Opus')
 
-    const opus = await compose($, OPUS, ['Agent', 'Bash'])
-    expect(opus.sections.map(s => s.text).join('\n')).not.toContain(`call ${ASK_TOOL} first`)
+    seen.lead = OPUS
+    const opus = await notesAt($, seen, 5_000)
+    expect(opus).toContain('Stronger model suggested')
+    expect(opus).not.toContain(`call ${ASK_TOOL} first`)
   })
 
   test('pieces: whom each model asks, and the failures it reads', () => {
@@ -2111,7 +2570,7 @@ describe('routing by strength', () => {
     seen.reply = 'opus | long | normal | whole repo audit'
     await spawnAs($, OPUS, GEMINI, 'Read the whole repo and list every place the config is parsed')
     expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
-    const text = (await compose($, OPUS, ['Agent', 'Edit'])).sections.find(s => s.id === 'model-router:delegation')?.text ?? ''
+    const text = await notesAt($, seen, 150_000)
     expect(text).toContain('Claude Opus 5.5 on the same Google plan')
     expect(text).toContain('these MCP servers: playwright')
     expect(text).toContain('fetch it yourself first')

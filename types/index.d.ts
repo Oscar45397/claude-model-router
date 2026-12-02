@@ -22,6 +22,18 @@ export type RouterSettings = {
   advisor: boolean
   /** Offer the Gemini helper (Antigravity CLI) when it is installed. On by default. */
   gemini: boolean
+  /**
+   * Tokens in the lead's conversation from which it is briefed on handing work off: below it a
+   * hand-off rarely pays, so the lead is told nothing. 0 briefs it from its first prompt.
+   */
+  briefAt: number
+  /** Also sort general-purpose subagents the lead names a model for, never above that model. */
+  routeNamed: boolean
+  /**
+   * How many times in one wait on the person the router reads the lead's prompt cache to keep
+   * it from lapsing. 0 turns the cache keeper off, also while helpers run.
+   */
+  warm: number
 }
 
 /** Where the Antigravity CLI stands on this machine, and what Gemini runs did this session. */
@@ -77,10 +89,25 @@ export type RouterStats = {
   reused: number
   /** Questions put to a stronger model, by a helper, the lead or the router, while the work stayed put. */
   advised: number
-  /** Estimated dollars saved: helpers' tokens priced at the lead's model, less what they, the router's Haiku calls and the advisor cost. */
+  /**
+   * Estimated dollars saved, net: what the helpers' work would have cost the lead in its own
+   * conversation (a sorted subagent: on the model it would have run on), plus cache re-writes
+   * the keeper avoided, less everything in spentUsd. Negative when the router cost more than it saved.
+   */
   savedUsd: number
-  /** What the helpers, the router's own Haiku calls and the advisor cost, at list prices. */
+  /**
+   * What the router cost, at list prices: the helpers, what handing off cost the lead (briefs,
+   * reports, the requests around them), its own Haiku calls, the advisor and the keeper's pings.
+   */
   spentUsd: number
+  /** Requests the keeper made to hold the lead's prompt cache. */
+  pings: number
+  /** Whole-conversation cache re-writes those pings avoided. */
+  kept: number
+  /** What those re-writes would have cost over a cache read; part of savedUsd. */
+  keptUsd: number
+  /** General-purpose subagents started on a cheaper model than the one the lead named. */
+  lowered: number
   /** Of savedUsd, what each tier's helpers saved; negative for an expert above the lead. */
   savedByTier: TierNumbers
   /** Tokens each tier's helpers processed: prompt (fresh, cached and cache writes) and output. */

@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "discounts-feature",
+  "kind": "feature across modules",
+  "arm": "on",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4548604,
+  "by_model": {
+   "opus": {
+    "tokens": 178145,
+    "output": 3970,
+    "cost": 0.4548604
+   }
+  },
+  "turns": 3,
+  "wall_s": 33.3,
+  "is_error": false,
+  "at": "2026-12-02T20:53:24"
+ },
+ "result": "I've added the discount codes, and all 12 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n**The date crash:** `parse_date` read fixed positions, so it broke on unpadded dates like `2026-1-5` in `data/orders.csv`. It now splits on `-`, so dates work with or without leading zeros. I added a test for the unpadded case in `tests/test_storage.py`.\n\n**What's new:**\n- **`data/discounts.csv`:** holds the two codes, SAVE10 and BULK25.\n- **`shop/discounts.py`:** contains `load_discounts` and `apply_discount` as you specified.\n- **`shop/cli.py`:** `report --discount CODE` makes the Revenue line the sum of the discounted orders. An unknown code prints `Unknown discount code: CODE` and exits with status 1. `main()` now returns an exit code, and it takes the orders and discounts file paths as optional arguments so the tests can point it at the data files.\n- **`tests/test_discounts.py`:** covers loading the codes, a discount above, at and below `min_qty`, rounding, the report with and without a code, and an unknown code, including one test that runs the real command and checks the exit status.\n- **`README.md`:** has a new \"Discounts\" section explaining the flag.\n\n**Running the report on the current orders:**\n\n| Command | Revenue |\n|---|---|\n| `report` | 10.5 |\n| `report --discount BULK25` | 8.75 |\n| `report --discount SAVE10` | 9.45 |\n\nEach order's discounted amount is rounded to 2 decimals before they're added up, and the total is rounded again.\n\nThe changes aren't committed.",
+ "diffstat": " README.md             | 11 +++++++++++\n shop/cli.py           | 33 +++++++++++++++++++++++++--------\n shop/storage.py       |  4 ++--\n tests/test_storage.py |  3 +++\n 4 files changed, 41 insertions(+), 10 deletions(-)\n"
+}

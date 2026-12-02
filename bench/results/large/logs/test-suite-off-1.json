@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "test-suite",
+  "kind": "full test suite + fixes",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.5981712,
+  "by_model": {
+   "opus": {
+    "tokens": 378921,
+    "output": 8069,
+    "cost": 0.5981712
+   }
+  },
+  "turns": 6,
+  "wall_s": 71.1,
+  "is_error": false,
+  "at": "2026-12-02T20:52:34"
+ },
+ "result": "I wrote the four test files (60 tests in all), fixed three bugs in `shop/`, and the suite now passes: `python3 -m unittest discover -s tests -t .` runs 60 tests with no failures. `python3 -m shop.cli report` also runs cleanly now:\n\n```\nAPL: 4\nBAN: 18\nCHR: 40\nRevenue: 10.5\nReport complete.\n```\n\nAs a check, I ran the suite against the original `shop/` code and it failed (7 failures, 7 errors), so the tests do catch these bugs.\n\n**Bugs fixed**\n1. **`shop/storage.py` `parse_date`** made the report crash. It read the year, month and day from fixed character positions, so dates like `2026-1-5` in `data/orders.csv` raised `ValueError`. It now splits on `-`, so the month and day can have one or two digits. It ignores surrounding whitespace and raises `ValueError` for a badly formatted date.\n2. **`shop/inventory.py` `Inventory.remove`** accepted zero or negative amounts. `remove(\"APL\", -3)` actually *added* 3 to the stock. It now raises `ValueError`, the same as `add` does.\n3. **`shop/cli.py`**: fixed the typo \"recieve\" \u2192 \"receive\" in the empty-report message.\n\n**Tests**\n- **`tests/test_inventory.py`**: `OutOfStock`, and every `Inventory` method. Covers adding to existing stock, removing all of an item (which deletes its entry), and `low_stock`'s threshold (an item at exactly the threshold isn't counted as low). Also covers errors: zero or negative amounts, removing more than is in stock or an item that doesn't exist, and checks that stock is unchanged after each error.\n- **`tests/test_storage.py`** (replaces the single existing test): dates with and without leading zeros, invalid and badly formatted dates, and `load_orders` with type conversion, empty files, column order, a missing file and bad values. Also loads the real data file, and covers `calc_totl` rounding and `totals_by_sku`.\n- **`tests/test_stats.py`**: `mean` on lists, tuples and generators, plus empty and non-numeric input.\n- **`tests/test_cli.py`**: the exact output of `report` (normal, empty, missing file and default path), how `main` handles commands and usage, and a subprocess run of `python3 -m shop.cli report`.\n\nThe README has the same \"recieve\" typo. I left it alone because you asked for fixes in `shop/` only. Nothing is committed.",
+ "diffstat": " shop/cli.py           |   2 +-\n shop/inventory.py     |   2 +\n shop/storage.py       |   9 ++--\n tests/test_storage.py | 113 +++++++++++++++++++++++++++++++++++++++++++++++++-\n 4 files changed, 121 insertions(+), 5 deletions(-)\n"
+}

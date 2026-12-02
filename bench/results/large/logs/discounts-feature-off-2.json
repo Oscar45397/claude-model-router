@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "discounts-feature",
+  "kind": "feature across modules",
+  "arm": "off",
+  "rep": 2,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4362512,
+  "by_model": {
+   "opus": {
+    "tokens": 171616,
+    "output": 3869,
+    "cost": 0.4362512
+   }
+  },
+  "turns": 3,
+  "wall_s": 33.2,
+  "is_error": false,
+  "at": "2026-12-02T20:53:57"
+ },
+ "result": "Discount codes now work in the report, and all 11 tests pass (`python3 -m unittest discover -s tests -t .`).\n\n- **Date crash:** `parse_date` in `shop/storage.py` assumed zero-padded dates, but `data/orders.csv` has some like `2026-1-5`. It now splits on `-`, so both forms work. I added a test for the unpadded form to `tests/test_storage.py`.\n- **Discount codes:** `data/discounts.csv` has the two codes you specified. The new `shop/discounts.py` has `load_discounts` and `apply_discount`, which takes the percentage off an order only when its quantity meets the code's minimum, then rounds to 2 decimals.\n- **CLI flag:** `python3 -m shop.cli report --discount CODE` prints the usual report, but the Revenue line is the sum of the discounted order totals. An unknown code prints `Unknown discount code: CODE` and exits with status 1. If `--discount` is given without a code, it prints the usage line and exits with status 2.\n- **Report results** on the current data:\n\n  | Run | Revenue |\n  |---|---|\n  | Plain report | 10.5 |\n  | `SAVE10` | 9.45 |\n  | `BULK25` | 8.75 |\n\n  `BULK25` only reduces the orders of 12 bananas and 40 cherries, since the other orders are below its minimum of 10.\n- **Tests:** `tests/test_discounts.py` covers loading the codes and applying a discount above, at and below the minimum quantity. It also runs the CLI as a real subprocess: no code, both valid codes, and an unknown code checked for its message and exit status 1.\n- **README:** there's a new \"Discounts\" section explaining the flag.\n\nI haven't committed anything.",
+ "diffstat": " README.md             | 11 +++++++++++\n shop/cli.py           | 30 +++++++++++++++++++++++-------\n shop/storage.py       |  4 ++--\n tests/test_storage.py |  3 +++\n 4 files changed, 39 insertions(+), 9 deletions(-)\n"
+}

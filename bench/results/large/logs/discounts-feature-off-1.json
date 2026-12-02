@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "discounts-feature",
+  "kind": "feature across modules",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.4836898,
+  "by_model": {
+   "opus": {
+    "tokens": 306148,
+    "output": 4373,
+    "cost": 0.4836898
+   }
+  },
+  "turns": 5,
+  "wall_s": 39.8,
+  "is_error": false,
+  "at": "2026-12-02T20:52:21"
+ },
+ "result": "The discount codes feature is done and all 11 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n- **Date crash fixed:** the report crashed because `parse_date` in `shop/storage.py` assumed zero-padded dates. It now splits on `-`, so dates like `2026-1-5` load. I added a test for that to `tests/test_storage.py`.\n- **Discount data:** `data/discounts.csv` has the two codes you specified, SAVE10 and BULK25.\n- **Discount logic:** `shop/discounts.py` provides `load_discounts` and `apply_discount` as you described.\n- **Report flag:** `report --discount CODE` works.\n  - With BULK25, Revenue is 8.75; with SAVE10 it is 9.45; with no discount it stays at 10.5.\n  - An unknown code prints `Unknown discount code: CODE` and exits with status 1.\n  - I also accept `--discount=CODE`.\n  - Any other unexpected arguments print the usage line and exit with status 2.\n- **Tests:** `tests/test_discounts.py` covers loading the file, discounts above, at and below `min_qty`, rounding, and the report with and without a code. The unknown-code test runs the command for real to check the exit status.\n- **README:** there is a new \"Discounts\" section explaining the flag.\n\nNothing is committed yet.",
+ "diffstat": " README.md             | 11 +++++++++++\n shop/cli.py           | 41 +++++++++++++++++++++++++++++++++--------\n shop/storage.py       |  4 ++--\n tests/test_storage.py |  3 +++\n 4 files changed, 49 insertions(+), 10 deletions(-)\n"
+}

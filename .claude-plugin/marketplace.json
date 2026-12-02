@@ -1,6 +1,13 @@
 {
   "name": "model-router",
-  "description": "A lead-agent mod for Claude Code: cheap Haiku and Sonnet helpers for small work, a reviewed expert for the hardest parts.",
-  "owner": { "name": "Oscar45397" },
-  "plugins": [{ "name": "model-router", "source": "./" }]
+  "description": "A lead-agent mod for Claude Code that lowers what a long session costs: a prompt cache kept warm, cheaper helpers where a hand-off pays, and honest net savings.",
+  "owner": {
+    "name": "Oscar45397"
+  },
+  "plugins": [
+    {
+      "name": "model-router",
+      "source": "./"
+    }
+  ]
 }

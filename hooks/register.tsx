@@ -105,16 +105,32 @@ import type { GeminiRun, UsageFile } from './gemini-overlay'
 import {
   EXPERT_TYPE,
   HANDOFF,
+  NEEDS_MODEL,
   QUICK_FIX_TYPE,
   REGISTERED_TIER,
   WORKER_TYPE,
-  delegationSection,
+  briefingText,
   effortFor,
   geminiSpec,
   helperSpecs,
+  leadNoteText,
+  loweredText,
+  reminderText,
   roleOf,
   timesDearer,
 } from './helpers'
+import type { NoteInput } from './helpers'
+import {
+  EXTRA_LEAD_REQUESTS,
+  WRITE_1H,
+  WRITE_5M,
+  handOffUsd,
+  kTokens,
+  leadWouldPayUsd,
+  rewriteUsd,
+  tokensIn,
+} from './economics'
+import { KEEP_PROMPT, KEEP_USER_DEFAULT, KEEP_USER_MAX, isCacheHit, keepFor, marginMs } from './keeper'
 import {
   FLOOR_SIMILARITY,
   HINT_SIMILARITY,
@@ -134,7 +150,7 @@ import {
   pathsOf,
   pruneLessons,
 } from './learn'
-import { costOf, formatUsd } from './pricing'
+import { costOf, formatUsd, promptTokensOf, ratesFor } from './pricing'
 import {
   DEFAULT_CACHE_MS,
   cacheMsOf,
@@ -191,6 +207,9 @@ const DEFAULT_SETTINGS: RouterSettings = {
   effort: 'balanced',
   advisor: true,
   gemini: true,
+  briefAt: 100_000,
+  routeNamed: true,
+  warm: KEEP_USER_DEFAULT,
 }
 const EMPTY_STATS: RouterStats = {
   sent: 0,
@@ -201,6 +220,10 @@ const EMPTY_STATS: RouterStats = {
   advised: 0,
   savedUsd: 0,
   spentUsd: 0,
+  pings: 0,
+  kept: 0,
+  keptUsd: 0,
+  lowered: 0,
   savedByTier: emptyTiers(),
   tokensByTier: emptyTiers(),
 }
@@ -208,11 +231,11 @@ const EMPTY_STATS: RouterStats = {
 // Change a tag when that value's fields change: an earlier version's value
 // outlives a reload, and the tag makes the new code read it as the initial.
 const settingsAtom = atom({ plugin: 'model-router', key: 'settings' } as const, DEFAULT_SETTINGS, {
-  shape: 'settings-5',
+  shape: 'settings-6',
 })
 const lastAtom = atom({ plugin: 'model-router', key: 'last' } as const, null, { shape: 'last-3' })
 const statsAtom = atom({ plugin: 'model-router', key: 'stats' } as const, EMPTY_STATS, {
-  shape: 'stats-6',
+  shape: 'stats-7',
 })
 const suggestionAtom = atom({ plugin: 'model-router', key: 'suggestion' } as const, null, {
   shape: 'suggestion-1',
@@ -234,6 +257,13 @@ const LEDGER_KEY = 'ledger'
 const EXHAUSTED_KEY = 'exhausted'
 /** How long a run cut off by a usage limit waits to be continued. */
 const INTERRUPTED_MS = 24 * 60 * 60 * 1000
+
+/** The lead is reminded once its conversation has doubled since it was last told, and grown at least this much. */
+const REMIND_MIN_GROWTH = 100_000
+
+/** The person named a model in a prompt: a model the lead then names for a subagent may be their wish. */
+const MODEL_WORD = /\b(opus|fable|sonnet|haiku|mythos)\b/i
+const SUBAGENT_WORD = /\b(sub-?agents?|agents?|helpers?|workers?)\b/i
 
 /** Expert runs the lead may start in one turn. */
 const MAX_EXPERTS_PER_TURN = 2
@@ -264,7 +294,11 @@ type Dispatch = {
   description: string
   parentModel: string
   parentTier: RouterTier
-  /** The highest tier this helper may reach: the lead's, or the expert tier when that is on. */
+  /** The model its work is priced against: the lead's, or for a sorted subagent the one it would have run on. */
+  baseModel: string
+  /** The tier it may reach by being stuck: the lead's, or the model the lead named for it. */
+  cap: RouterTier
+  /** The highest tier this helper may reach: the lead's, the model the lead named, or the expert tier when that is on. */
   ceiling: RouterTier
   /** The tier it runs on now. */
   tier: RouterTier
@@ -305,6 +339,25 @@ type Dispatch = {
   tokens: number
   /** Its run was cut off by a Claude usage limit: no lesson, and the next model continues it. */
   cutByLimit: boolean
+  /** Its first prompt (system prompt, tools and brief), which the lead would never have paid for; null before its first request. */
+  basePrompt: number | null
+  /** What its work has added to its conversation since: what the lead's own would have grown by. */
+  grown: number
+}
+
+/** The cache keeper's wait: from the lead's last request to its next. */
+type Keeper = {
+  timer: { cancel: () => void } | null
+  /** Pings made in this wait: while the lead was sure to go on, and while only the person could continue. */
+  sure: number
+  user: number
+  /** When the cache would have lapsed had the keeper done nothing; null before its first ping. */
+  lapseAt: number | null
+  /** When it lapses now, by the keeper's last ping. */
+  aliveUntil: number
+  isPinging: boolean
+  /** A ping was not served from the cache: the keeper costs more than it saves here, so it stays off for this session. */
+  isOff: boolean
 }
 
 /** An Antigravity run: its brief, kind and model, until its outcome is recorded. */
@@ -383,6 +436,22 @@ type Memory = {
   wrapperCut: Set<string>
   /** What the overlay add-on card last wrote (hooks/overlay.tsx). */
   card: CardMemory
+  /** The lead's conversation as its last request left it: tokens, the model, and what a cache write costs it. */
+  leadContext: number
+  leadModel: string | null
+  leadWrite: number
+  /** A turn of the lead's is in progress. */
+  isLeadBusy: boolean
+  /** What the lead's first note was written for, so it is given once. */
+  noted: string | null
+  /** What its briefing was written for, and the size of its conversation when it was last briefed or reminded. */
+  briefed: { signature: string; at: number } | null
+  /** The person's prompt for this turn names a model, or an earlier one said which model subagents run on: named models stand. */
+  turnNamesModel: boolean
+  keepsNamed: boolean
+  /** What the lead reads on an Agent call whose named model the router lowered, by tool call. */
+  lowered: Map<string, string>
+  keeper: Keeper
 }
 
 const keyOf = (task: string): string => task.replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200)
@@ -403,6 +472,13 @@ function readSettings(value: unknown): RouterSettings | null {
     effort,
     advisor: typeof v.advisor === 'boolean' ? v.advisor : DEFAULT_SETTINGS.advisor,
     gemini: typeof v.gemini === 'boolean' ? v.gemini : DEFAULT_SETTINGS.gemini,
+    briefAt:
+      typeof v.briefAt === 'number' && Number.isFinite(v.briefAt) && v.briefAt >= 0 ? Math.round(v.briefAt) : DEFAULT_SETTINGS.briefAt,
+    routeNamed: typeof v.routeNamed === 'boolean' ? v.routeNamed : DEFAULT_SETTINGS.routeNamed,
+    warm:
+      typeof v.warm === 'number' && Number.isFinite(v.warm)
+        ? Math.min(KEEP_USER_MAX, Math.max(0, Math.round(v.warm)))
+        : DEFAULT_SETTINGS.warm,
   }
 }
 
@@ -596,7 +672,8 @@ function bandText(stats: RouterStats, lessonCount: number, last: RouterLast | nu
   if (running > 0) parts.push(`${running} running`)
   if (stats.reused > 0) parts.push(`${stats.reused} reused`)
   if (stats.advised > 0) parts.push(`${stats.advised} advised`)
-  parts.push(`est. saved ${formatUsd(stats.savedUsd)}`)
+  if (stats.kept > 0) parts.push(`${stats.kept} cache re-write${stats.kept === 1 ? '' : 's'} avoided`)
+  parts.push(stats.savedUsd >= 0 ? `est. saved ${formatUsd(stats.savedUsd)} net` : `est. ${formatUsd(-stats.savedUsd)} more than without`)
   if (lessonCount > 0) parts.push(`${lessonCount} learned`)
   if (last && last.outcome !== 'sent') parts.push(`last: ${LABEL[last.tier]} ${last.reason}`)
   return parts.join(' · ')
@@ -608,10 +685,24 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
     `Helpers: ${settings.enabled ? 'on' : 'off'} · expert above your model: ${
       settings.upTo ? `up to ${LABEL[settings.upTo]} (reviewed)` : 'off'
     } · advisor: ${settings.advisor ? 'on' : 'off'} · helper effort: ${settings.effort} · lessons learned: ${lessonCount}`,
-    `General-purpose subagents routed: ${
-      settings.routeGeneral ? `on (${settings.classifier === 'ai' ? 'Haiku sorts them' : 'keyword rules'})` : 'off'
+    `The lead is briefed on handing work off ${
+      settings.briefAt > 0
+        ? `once its conversation passes ${kTokens(settings.briefAt)} tokens (below that a hand-off rarely pays)`
+        : 'from its first prompt'
+    }, in a note beside the conversation: the system prompt and the prompt cache are never touched · /router at <n>k | always`,
+    `Cache keeper: ${
+      settings.warm > 0
+        ? `on. Shortly before the lead's prompt cache would lapse, one small request reads it: while a helper runs or the lead is mid-turn, and up to ${settings.warm} time${settings.warm === 1 ? '' : 's'} while the session waits on you`
+        : 'off'
+    } · /router warm <n> | off`,
+    `General-purpose subagents sorted: ${
+      settings.routeGeneral
+        ? `on (${settings.classifier === 'ai' ? 'Haiku sorts them' : 'keyword rules'}${settings.routeNamed ? ', also those the lead names a model for, never above that model' : ', only those the lead names no model for'})`
+        : 'off'
+    } · /router named on | off`,
+    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.lowered} started below the model the lead named, ${stats.reused} follow-up${stats.reused === 1 ? '' : 's'} passed to a helper that had the files loaded, ${stats.advised} question${stats.advised === 1 ? '' : 's'} to a stronger model, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused, ${stats.pings} cache ping${stats.pings === 1 ? '' : 's'} (${stats.kept} re-write${stats.kept === 1 ? '' : 's'} avoided) · ${
+      stats.savedUsd >= 0 ? `est. saved ${formatUsd(stats.savedUsd)} net` : `est. ${formatUsd(-stats.savedUsd)} more than without the router`
     }`,
-    `This session: ${stats.sent} helper${stats.sent === 1 ? '' : 's'} started${tiers ? ` (${tiers})` : ''}, ${stats.reused} follow-up${stats.reused === 1 ? '' : 's'} passed to a helper that had the files loaded, ${stats.advised} question${stats.advised === 1 ? '' : 's'} to a stronger model, ${stats.raised} moved up a tier, ${stats.refused} expert request${stats.refused === 1 ? '' : 's'} refused · est. saved ${formatUsd(stats.savedUsd)}`,
     settings.advisor
       ? 'Advisor on: a stuck or unsure model asks a stronger one (up to Opus, or the expert tier) for a decision and keeps the task; a stuck helper hands over only if it is still stuck after the advice.'
       : 'Advisor off: a stuck helper hands over to the next tier straight away.',
@@ -619,7 +710,7 @@ function statusText(settings: RouterSettings, stats: RouterStats, lessonCount: n
       settings.upTo ? `, and the hardest parts to ${EXPERT_TYPE} (${LABEL[settings.upTo]}) when the reviewer agrees` : ''
     }.`,
     `Gemini helper (${GEMINI_TYPE}, Antigravity CLI): ${settings.gemini ? 'on' : 'off'} · /router gemini for details`,
-    'Commands: /router (the summary) · status · sessions · moves · usage · on · off · advisor on · advisor off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · gemini connectors · lessons · forget · reset · /router-ask <question>',
+    'Commands: /router (the summary) · status · sessions · moves · usage · on · off · at <n>k · at always · warm <n> · warm off · named on · named off · advisor on · advisor off · up opus · up fable · up off · effort lean · balanced · thorough · general on · general off · ai · rules · gemini on · gemini off · gemini check · gemini install · gemini connectors · lessons · forget · reset · /router-ask <question>',
   ].join('\n')
 }
 
@@ -1064,6 +1155,238 @@ async function askFromSuggestion($: EngineInterface, memory: Memory): Promise<vo
   }
 }
 
+/** How long the lead's prompt cache lives, by what the engine says of it. */
+const TTL_5M_MS = 5 * 60 * 1000
+const TTL_1H_MS = 60 * 60 * 1000
+
+/** One request's usage as `turn.step` reports it. */
+type StepUse = Parameters<typeof costOf>[0] & Parameters<typeof cacheMsOf>[0] & { model: string }
+
+/** Tokens in the lead's conversation: what its last request carried, or the engine's figure for a session just resumed. */
+async function leadContextNow($: EngineInterface, memory: Memory): Promise<number> {
+  if (memory.leadContext > 0) return memory.leadContext
+  try {
+    return (await $.session.usage()).context.tokens ?? 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * What the lead should read now, beside its prompt (`atPrompt`) or a tool
+ * result: its first note, the briefing on handing work off once its
+ * conversation is long enough for that to pay, and a reminder each time it
+ * has doubled since. Each is one block at the end of the conversation, so the
+ * system prompt, and with it the prompt cache, is never touched.
+ */
+async function leadNotes($: EngineInterface, memory: Memory, atPrompt: boolean): Promise<string[]> {
+  const settings = await read($, settingsAtom)
+  if (!settings.enabled) return []
+  const leadModel = await $.session.model()
+  const lead = tierOf(leadModel)
+  if (!lead) return []
+  const context = await leadContextNow($, memory)
+  const g = await read($, geminiAtom)
+  const canDelegate = memory.hasHelpers
+  if (settings.gemini && canDelegate && g.status === 'ready' && !memory.geminiExtras) {
+    memory.geminiExtras = {
+      strengths: strengthsText([...g.models, ...(g.claudeModels ?? [])]),
+      nudge: nudgeText(await loadLedger($), await $.clock.now()),
+    }
+  }
+  const i: NoteInput = {
+    lead,
+    leadModel,
+    context,
+    write: memory.leadWrite,
+    isBackground: memory.isBackground,
+    canDelegate,
+    upTo: settings.upTo,
+    advisor: settings.advisor ? advisorTier(lead, lead, settings.upTo) : null,
+    geminiLine: settings.gemini && canDelegate ? geminiLine(g, memory.geminiExtras ?? {}) : null,
+    sortsGeneral: settings.routeGeneral,
+    sortsNamed: settings.routeGeneral && settings.routeNamed,
+  }
+  const noteFor = [lead, i.upTo, i.advisor].join('|')
+  const briefFor = [noteFor, canDelegate, i.geminiLine !== null, i.sortsGeneral, i.sortsNamed].join('|')
+
+  // Decided and marked with no await in between, so tool calls that end together add one note between them.
+  const isDue = context >= settings.briefAt && memory.briefed?.signature !== briefFor
+  if (isDue) {
+    memory.briefed = { signature: briefFor, at: context }
+    const text = briefingText(i)
+    if (text) {
+      memory.noted = noteFor
+      return [text]
+    }
+  }
+  const notes: string[] = []
+  if (atPrompt && memory.noted !== noteFor) {
+    memory.noted = noteFor
+    const text = leadNoteText(i)
+    if (text) notes.push(text)
+  }
+  const told = memory.briefed
+  if (!isDue && told && context >= told.at * 2 && context - told.at >= REMIND_MIN_GROWTH) {
+    memory.briefed = { ...told, at: context }
+    const text = reminderText(i)
+    if (text) notes.push(text)
+  }
+  return notes
+}
+
+/** Whether a helper or any other subagent of this session is running: the lead is then sure to be called on again. */
+async function isAnythingRunning($: EngineInterface, memory: Memory): Promise<boolean> {
+  if (runningCount(memory) > 0) return true
+  try {
+    return (await $.agent.list()).some(a => a.kind === 'local_agent' && (a.taskStatus === 'running' || a.taskStatus === 'pending'))
+  } catch {
+    return false
+  }
+}
+
+/** When the lead's prompt cache lapses, by the engine's figure and the keeper's own last ping; 0 when it is cold. */
+function lapseOf(cache: { isWarm: boolean; expiresAt?: number } | undefined, k: Keeper): number {
+  return Math.max(cache?.isWarm ? (cache.expiresAt ?? 0) : 0, k.aliveUntil)
+}
+
+/** Sets the keeper's one timer for shortly before the lead's prompt cache lapses. */
+async function armKeeper($: EngineInterface, memory: Memory): Promise<void> {
+  const k = memory.keeper
+  if (k.timer || k.isPinging || k.isOff) return
+  try {
+    const settings = await read($, settingsAtom)
+    if (!settings.enabled || settings.warm <= 0) return
+    const cache = (await $.session.usage()).promptCache
+    const now = await $.clock.now()
+    const lapseAt = lapseOf(cache, k)
+    if (lapseAt <= now) return
+    const wait = Math.max(1_000, lapseAt - marginMs(cache?.ttl === '5m' ? TTL_5M_MS : TTL_1H_MS) - now)
+    // Another call may have set it while this one waited on the engine.
+    if (k.timer || k.isPinging) return
+    k.timer = $.clock.after(wait, () => {
+      k.timer = null
+      void keepWarm($, memory).catch(error => $.ui.log(`model-router: cache keeper failed (${String(error)})`, { to: 'debug' }))
+    })
+  } catch (error) {
+    $.ui.log(`model-router: cache keeper not set (${String(error)})`, { to: 'debug' })
+  }
+}
+
+/**
+ * The keeper's timer: the lead's prompt cache is about to lapse. If the lead
+ * is sure to go on, or the person's allowance for this wait is not used up,
+ * one small request reads the cache, which starts its life over. See keeper.ts.
+ */
+async function keepWarm($: EngineInterface, memory: Memory): Promise<void> {
+  const k = memory.keeper
+  if (k.isPinging || k.isOff) return
+  const settings = await read($, settingsAtom)
+  if (!settings.enabled || settings.warm <= 0) return
+  // The cache belongs to the model the lead last ran on: after a switch there is nothing of this model's to keep.
+  const model = await $.session.model()
+  if (memory.leadModel && tierOf(memory.leadModel) !== tierOf(model)) return
+  const usage = await $.session.usage()
+  const cache = usage.promptCache
+  const ttlMs = cache?.ttl === '5m' ? TTL_5M_MS : TTL_1H_MS
+  const now = await $.clock.now()
+  const lapseAt = lapseOf(cache, k)
+  if (lapseAt <= now) return
+  // A request since the timer was set moved the lapse on: wait for the new time.
+  if (lapseAt - now > marginMs(ttlMs) + 5_000) return armKeeper($, memory)
+
+  const context = usage.context.tokens ?? memory.leadContext
+  const isSure = memory.isLeadBusy || (await isAnythingRunning($, memory))
+  const who = keepFor({ context, isSure, sure: k.sure, user: k.user, userMax: settings.warm })
+  if (!who) return
+
+  k.isPinging = true
+  try {
+    const reply = await $.model.fork({ prompt: KEEP_PROMPT })
+    const used = 'usage' in reply ? reply.usage : undefined
+    if (!used) return
+    const spent = costOf(used, model)
+    await update($, statsAtom, s => ({ ...s, pings: s.pings + 1, spentUsd: s.spentUsd + spent, savedUsd: s.savedUsd - spent }))
+    if (!isCacheHit(used.cache_read_input_tokens, promptTokensOf(used))) {
+      // The engine said the cache was warm and the request did not read it: keeping on would cost a re-write each time.
+      k.isOff = true
+      $.ui.log(
+        `model-router: the cache keeper's request was not served from the prompt cache (about ${formatUsd(spent)}), so the keeper is off for the rest of this session`,
+      )
+      await saveSession($, memory)
+      return
+    }
+    const isFirst = k.lapseAt === null
+    if (isFirst) k.lapseAt = lapseAt
+    if (who === 'sure') k.sure += 1
+    else k.user += 1
+    k.aliveUntil = (await $.clock.now()) + ttlMs
+    const why = who === 'sure' ? (memory.isLeadBusy ? 'the lead is mid-turn' : 'helpers are still running') : 'in case you come back soon'
+    const line = `♨ model-router read the prompt cache to keep it from lapsing (${kTokens(context)} tokens, about ${formatUsd(spent)}; writing them again would cost about ${formatUsd(rewriteUsd(model, context, memory.leadWrite))}): ${why}`
+    $.ui.log(line, isFirst ? undefined : { to: 'debug' })
+  } finally {
+    k.isPinging = false
+  }
+  await saveSession($, memory)
+  await armKeeper($, memory)
+}
+
+/**
+ * The lead's first request after a wait the keeper pinged through: if it came
+ * after the cache would have lapsed and still read it, a whole-conversation
+ * re-write was avoided, and that is what the pings bought.
+ */
+async function settleKeeper($: EngineInterface, memory: Memory, usage: StepUse): Promise<void> {
+  const k = memory.keeper
+  const pings = k.sure + k.user
+  const lapseAt = k.lapseAt
+  k.sure = 0
+  k.user = 0
+  k.lapseAt = null
+  k.aliveUntil = 0
+  if (pings === 0 || lapseAt === null) return
+  const prompt = promptTokensOf(usage)
+  const rates = ratesFor(usage.model, prompt)
+  if (!rates || (await $.clock.now()) < lapseAt || !isCacheHit(usage.cache_read_input_tokens, prompt)) return
+  const read = usage.cache_read_input_tokens
+  const gross = (read * (rates.input * memory.leadWrite - rates.cacheRead)) / 1_000_000
+  await update($, statsAtom, s => ({ ...s, kept: s.kept + 1, keptUsd: s.keptUsd + gross, savedUsd: s.savedUsd + gross }))
+  $.ui.log(
+    `♨ model-router kept the prompt cache through the wait: ${kTokens(read)} tokens read instead of written again, about ${formatUsd(gross)} saved for ${pings} ping${pings === 1 ? '' : 's'}`,
+  )
+  await saveSession($, memory)
+}
+
+/** After each request of the lead's own: how long its conversation is now, and what the keeper's wait came to. */
+async function afterLeadStep($: EngineInterface, memory: Memory, usage: StepUse): Promise<void> {
+  await settleKeeper($, memory, usage)
+  memory.leadContext = promptTokensOf(usage) + usage.output_tokens
+  memory.leadModel = usage.model
+  const cacheMs = cacheMsOf(usage)
+  if (cacheMs !== null) memory.leadWrite = cacheMs > DEFAULT_CACHE_MS ? WRITE_1H : WRITE_5M
+  await armKeeper($, memory)
+}
+
+/** What handing a run off cost the lead itself: its brief, the report, and the requests around them. Comes off the savings. */
+async function chargeHandOff($: EngineInterface, memory: Memory, d: Dispatch, answer: string): Promise<void> {
+  if (d.role === 'general') return
+  const spent = handOffUsd(
+    d.parentModel,
+    memory.leadContext,
+    EXTRA_LEAD_REQUESTS[d.tier],
+    tokensIn(d.task),
+    tokensIn(answer),
+    memory.leadWrite,
+  )
+  if (spent <= 0) return
+  await update($, statsAtom, s => ({
+    ...s,
+    savedUsd: s.savedUsd - spent,
+    spentUsd: s.spentUsd + spent,
+    savedByTier: { ...s.savedByTier, [d.tier]: s.savedByTier[d.tier] - spent },
+  }))
+}
+
 export const register: Register = on => {
   const memory: Memory = {
     dispatches: new Map(),
@@ -1093,6 +1416,16 @@ export const register: Register = on => {
     geminiPython: undefined,
     geminiBusy: null,
     card: newCardMemory(),
+    leadContext: 0,
+    leadModel: null,
+    leadWrite: WRITE_1H,
+    isLeadBusy: false,
+    noted: null,
+    briefed: null,
+    turnNamesModel: false,
+    keepsNamed: false,
+    lowered: new Map(),
+    keeper: { timer: null, sure: 0, user: 0, lapseAt: null, aliveUntil: 0, isPinging: false, isOff: false },
   }
 
   on('session.start', async ($, e, next) => {
@@ -1103,7 +1436,7 @@ export const register: Register = on => {
     await $.command.register({
       name: 'router',
       description: 'Helper subagents: a short summary of this and past sessions, plus settings, lessons and moves up',
-      argumentHint: 'status | sessions | moves | usage | ask <question> | on | off | up opus|fable|off | effort lean|balanced|thorough | gemini on|off|check|install|connectors | lessons | forget',
+      argumentHint: 'status | sessions | moves | usage | ask <question> | on | off | at <n>k|always | warm <n>|off | named on|off | up opus|fable|off | effort lean|balanced|thorough | gemini on|off|check|install|connectors | lessons | forget',
     })
     await $.command.register({
       name: 'router-ask',
@@ -1135,6 +1468,7 @@ export const register: Register = on => {
     if ((await read($, settingsAtom)).gemini && g.status !== 'installing') void checkGemini($, memory)
     await showCard($, memory)
     void writeGeminiCard($).catch(() => undefined)
+    void armKeeper($, memory)
 
     return next(e)
   })
@@ -1144,16 +1478,24 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     await ensureHelpers($, memory)
     const isOwn = !SKIPPED_ORIGINS.has(e.origin.kind) && e.isMeta !== true && e.command === undefined
-    if (isOwn) {
-      const before = memory.previousLead
-      const now = await $.clock.now()
-      memory.isNextTurnRetry =
-        before !== null && now - before.endedAt < RETRY_WINDOW_MS && RETRY.test(e.text)
+    if (!isOwn) return next(e)
+    const before = memory.previousLead
+    const now = await $.clock.now()
+    memory.isNextTurnRetry =
+      before !== null && now - before.endedAt < RETRY_WINDOW_MS && RETRY.test(e.text)
+    memory.turnNamesModel = MODEL_WORD.test(e.text)
+    if (memory.turnNamesModel && SUBAGENT_WORD.test(e.text)) memory.keepsNamed = true
+    let notes: string[] = []
+    try {
+      notes = await leadNotes($, memory, true)
+    } catch (error) {
+      $.ui.log(`model-router: no note for the lead (${String(error)})`, { to: 'debug' })
     }
-    return next(e)
+    return next(notes.length > 0 ? { ...e, context: [...(e.context ?? []), ...notes] } : e)
   })
 
   on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) memory.isLeadBusy = true
     if (e.agentId !== undefined || e.text.trim() === '') return next(e)
     memory.firstPrompt ??= e.text
     const before = memory.isNextTurnRetry ? memory.previousLead : null
@@ -1179,28 +1521,6 @@ export const register: Register = on => {
     if (shown?.kind === 'lead' && lead && rank(lead) >= rank(shown.to)) await clearSuggestion($)
 
     return next(e)
-  })
-
-  // The lead's system prompt gets the delegation section.
-  on('prompt.compose', async ($, e, next) => {
-    const composed = await next(e)
-    const settings = await read($, settingsAtom)
-    const lead = tierOf(e.model)
-    if (!settings.enabled || !lead || e.traits.includes('teammate')) return composed
-
-    const canDelegate = e.tools.some(t => t === 'Agent' || t === 'Task')
-    const advisor = settings.advisor ? advisorTier(lead, lead, settings.upTo) : null
-    const g = await read($, geminiAtom)
-    if (settings.gemini && g.status === 'ready' && !memory.geminiExtras) {
-      memory.geminiExtras = {
-        strengths: strengthsText([...g.models, ...(g.claudeModels ?? [])]),
-        nudge: nudgeText(await loadLedger($), await $.clock.now()),
-      }
-    }
-    const gemini = settings.gemini ? geminiLine(g, memory.geminiExtras ?? {}) : null
-    const text = delegationSection(lead, memory.isBackground, settings.upTo, canDelegate, advisor, gemini)
-    if (!text) return composed
-    return { sections: [...composed.sections, { id: 'model-router:delegation', text, scope: 'session' }] }
   })
 
   // Off means the lead does not see the helpers; the expert shows only when it is above the lead.
@@ -1247,10 +1567,18 @@ export const register: Register = on => {
     if (!settings.enabled || !isFromLead || e.workflow) return next(e)
 
     const parentTier = tierOf(e.parentModel) ?? tierOf(await $.session.model())
-    const isGeneral = e.subagentType === 'general-purpose' && e.model === undefined && settings.routeGeneral
+    // A general-purpose subagent is sorted by its brief. One the lead names a model for is sorted too, never above
+    // that model, unless the brief or the person asked for the model.
+    const namedTier = roleOf(e.subagentType) === null ? tierOf(e.model) : null
+    const isNamed = roleOf(e.subagentType) === null && e.model !== undefined
+    const sortsNamed =
+      settings.routeNamed && namedTier !== null && !NEEDS_MODEL.test(e.prompt) && !memory.turnNamesModel && !memory.keepsNamed
+    const isGeneral = e.subagentType === 'general-purpose' && settings.routeGeneral && (!isNamed || sortsNamed)
     const role: HelperRole | null = roleOf(e.subagentType) ?? (isGeneral ? 'general' : null)
     if (!parentTier || !role) return next(e)
-    const ceiling = ceilingOf(parentTier, settings.upTo)
+    // What it would run on untouched, which is also as far as being stuck or a lesson may lift it.
+    const base: RouterTier = role === 'general' ? (namedTier ?? parentTier) : parentTier
+    const ceiling: RouterTier = role === 'general' && isNamed ? base : ceilingOf(parentTier, settings.upTo)
 
     let tier: RouterTier
     let reason = 'sent by the lead'
@@ -1296,7 +1624,7 @@ export const register: Register = on => {
       await noteMove($, memory, { ...expertMove, at: await $.clock.now(), kind: 'expert', reason })
     } else {
       const lessons = await loadLessons($)
-      let start: RouterTier | null = tierOf(e.model) ?? (role === 'general' ? null : REGISTERED_TIER[role])
+      let start: RouterTier | null = role === 'general' ? null : (tierOf(e.model) ?? REGISTERED_TIER[role])
       if (role === 'general') {
         const hints: Hint[] = matchLessons(lessons, e.prompt, HINT_SIMILARITY)
           .slice(0, 4)
@@ -1304,8 +1632,10 @@ export const register: Register = on => {
         const verdict = await classify($, e.prompt, hints)
         classifiedKind = verdict?.kind
         classifiedCritical = verdict?.critical
-        // Sorting never sends a general-purpose subagent above the lead.
-        if (!verdict || rank(verdict.tier) >= rank(parentTier)) return next(e)
+        // Sorting never sends a general-purpose subagent above the lead, or above the model the lead named.
+        if (!verdict || rank(verdict.tier) >= rank(base)) return next(e)
+        // Critical work keeps the model the lead chose for it.
+        if (isNamed && (verdict.critical ?? isCriticalByRules(e.prompt))) return next(e)
         start = verdict.tier
         reason = verdict.reason
       }
@@ -1339,7 +1669,7 @@ export const register: Register = on => {
           await learn($, earlier.task, earlier.tier, minTier, `the lead sent it again after ${LABEL[earlier.tier]}`)
         }
         // One re-send is evidence for the next tier, but not for going above the lead.
-        const lifted = lower(minTier, parentTier)
+        const lifted = lower(minTier, base)
         if (rank(lifted) > rank(tier)) {
           tier = lifted
           reason = 'sent again, so a stronger helper'
@@ -1360,7 +1690,7 @@ export const register: Register = on => {
       // What the router learned sets a floor. Above the lead it must have been learned twice.
       const learned = matchLessons(await loadLessons($), e.prompt, FLOOR_SIMILARITY)[0]?.lesson
       if (learned && rank(learned.minTier) > rank(tier)) {
-        const limit = learned.hits >= HITS_ABOVE_LEAD ? ceiling : parentTier
+        const limit = learned.hits >= HITS_ABOVE_LEAD ? ceiling : base
         const lifted = lower(learned.minTier, limit)
         if (rank(lifted) > rank(tier)) {
           tier = lifted
@@ -1377,8 +1707,8 @@ export const register: Register = on => {
       }
       // Critical work goes to the strongest model for it, never balanced onto a cheaper helper (quick fixes are fully specified).
       isCritical = role !== 'quick-fix' && (classifiedCritical ?? isCriticalByRules(e.prompt))
-      if (isCritical && rank(parentTier) > rank(tier)) {
-        tier = parentTier
+      if (isCritical && rank(base) > rank(tier)) {
+        tier = base
         reason = 'critical work: the strongest model'
         isRaised = true
         lifts.push({
@@ -1387,7 +1717,7 @@ export const register: Register = on => {
         })
       }
       // A cheap helper never goes above the lead on the lead's say-so alone: that is the expert's job.
-      tier = lower(tier, isLiftedByLesson ? ceiling : parentTier)
+      tier = lower(tier, isLiftedByLesson ? ceiling : base)
       if (lifts.length > 0 && rank(tier) > rank(start)) {
         await noteMove($, memory, {
           at: now,
@@ -1436,6 +1766,8 @@ export const register: Register = on => {
     if (result.deny !== undefined || result.agentId === undefined) return result
 
     const ran = tierOf(result.model) ?? tier
+    const isLowered = role === 'general' && isNamed && namedTier !== null && rank(ran) < rank(namedTier)
+    if (isLowered && namedTier) memory.lowered.set(e.tool_use_id, loweredText(namedTier, ran, reason))
     memory.dispatches.set(result.agentId, {
       agentId: result.agentId,
       role,
@@ -1443,6 +1775,8 @@ export const register: Register = on => {
       description: e.description,
       parentModel: e.parentModel,
       parentTier,
+      baseModel: role === 'general' ? (e.model ?? e.parentModel) : e.parentModel,
+      cap: base,
       ceiling,
       tier: ran,
       struggled: null,
@@ -1465,17 +1799,21 @@ export const register: Register = on => {
       kind: classifiedKind ?? kindByRules(e.prompt),
       tokens: 0,
       cutByLimit: false,
+      basePrompt: null,
+      grown: 0,
     })
     await update($, statsAtom, s => ({
       ...s,
       sent: s.sent + 1,
       byTier: { ...s.byTier, [ran]: s.byTier[ran] + 1 },
       raised: s.raised + (isRaised ? 1 : 0),
+      lowered: s.lowered + (isLowered ? 1 : 0),
     }))
     await noteLast($, e.description, ran, isRaised ? 'raised' : 'sent', reason)
     const arrow = isRaised || rank(ran) > rank(parentTier) ? '↗' : '↘'
     const effort = effortFor(role, ran, settings.effort)
-    $.ui.log(`${arrow} ${LABEL[ran]} helper (${effort} effort) on "${clip(e.description, 50)}": ${reason}`)
+    const instead = isLowered && namedTier ? `, not the ${LABEL[namedTier]} the lead named` : ''
+    $.ui.log(`${arrow} ${LABEL[ran]} helper (${effort} effort) on "${clip(e.description, 50)}": ${reason}${instead}`)
     await syncRunning($, memory)
     await saveSession($, memory)
 
@@ -1486,14 +1824,24 @@ export const register: Register = on => {
   // Running long never does: a big task needs many steps.
   on('turn.step', async function* ($, e, next) {
     const d = e.agentId === undefined ? undefined : memory.dispatches.get(e.agentId)
-    if (!d) return yield* next(e)
+    if (!d) {
+      if (e.agentId !== undefined) return yield* next(e)
+      // The lead's own request: how long its conversation is now decides what a hand-off is worth.
+      const own = yield* next(e)
+      try {
+        if (own.usage) await afterLeadStep($, memory, own.usage)
+      } catch (error) {
+        $.ui.log(`model-router: the lead's request was not measured (${String(error)})`, { to: 'debug' })
+      }
+      return own
+    }
 
     d.steps += 1
     const stuck = d.struggled === null ? struggleOf(d.actions) : null
     if (stuck) {
       // Stuck earns the lead's tier; above it, only plainly stuck does, and stuck again after a stronger model's advice is.
       const advised = d.advice && d.advisedOn === d.tier ? d.advice : null
-      const limit = stuck.isStark || advised ? d.ceiling : d.parentTier
+      const limit = stuck.isStark || advised ? d.ceiling : d.cap
       if (rank(d.tier) < rank(limit)) {
         const up = lower(nextTier(d.tier), limit)
         const still = advised ? `, still after ${LABEL[advised.tier]}'s advice` : ''
@@ -1533,7 +1881,25 @@ export const register: Register = on => {
       d.cacheMs = cacheMsOf(usage) ?? d.cacheMs
       const ranOn = tierOf(usage.model) ?? d.tier
       const spent = costOf(usage, usage.model)
-      const saved = costOf(usage, d.parentModel) - spent
+      // A sorted subagent would have run anyway, on the model it was moved from: the same tokens at that price.
+      // A helper did work the lead would have done in its own conversation: its steps at the lead's prices, on top
+      // of the lead's context, without the helper's first prompt.
+      const prompt = promptTokensOf(usage)
+      const grown = d.basePrompt === null ? 0 : Math.max(0, prompt - d.basePrompt)
+      if (d.basePrompt === null) d.basePrompt = prompt
+      const would =
+        d.role === 'general'
+          ? costOf(usage, d.baseModel)
+          : leadWouldPayUsd(
+              d.parentModel,
+              memory.leadContext,
+              Math.min(d.grown, grown),
+              Math.max(0, grown - d.grown),
+              usage.output_tokens,
+              memory.leadWrite,
+            )
+      d.grown = grown
+      const saved = would - spent
       const tokens = contextOf(usage)
       d.tokens += tokens
       await update($, statsAtom, s => ({
@@ -1574,27 +1940,45 @@ export const register: Register = on => {
       const stoodFor = memory.geminiRuns.get(e.agentId)
       if (stoodFor && e.tool === 'Bash' && ran.deny === undefined) await noteGeminiRun($, memory, e.agentId, stoodFor, ran.result, e)
     }
-    if (!action?.isFailure || ran.deny !== undefined) return ran
-
-    // Stuck for the first time on this tier: ask a stronger model before anything moves up.
-    let advice: string | null = null
-    try {
-      advice = await adviseIfStuck($, memory, e.agentId)
-    } catch (error) {
-      $.ui.log(`model-router: could not ask for advice (${String(error)})`, { to: 'debug' })
+    // What the model reads after the result: for the lead, that a model it named was lowered, and the briefing on
+    // handing work off once its conversation has grown long in the middle of a turn.
+    const notes: string[] = []
+    if (e.agentId === undefined && ran.deny === undefined) {
+      const lowered = memory.lowered.get(e.tool_use_id)
+      if (lowered) {
+        memory.lowered.delete(e.tool_use_id)
+        notes.push(lowered)
+      }
+      try {
+        notes.push(...(await leadNotes($, memory, false)))
+      } catch (error) {
+        $.ui.log(`model-router: no note for the lead (${String(error)})`, { to: 'debug' })
+      }
     }
-    return advice ? ({ ...ran, context: [...(ran.context ?? []), advice] } as typeof ran) : ran
+    // Stuck for the first time on this tier: ask a stronger model before anything moves up.
+    if (action?.isFailure && ran.deny === undefined) {
+      try {
+        const advice = await adviseIfStuck($, memory, e.agentId)
+        if (advice) notes.push(advice)
+      } catch (error) {
+        $.ui.log(`model-router: could not ask for advice (${String(error)})`, { to: 'debug' })
+      }
+    }
+    return notes.length > 0 ? ({ ...ran, context: [...(ran.context ?? []), ...notes] } as typeof ran) : ran
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
+      memory.isLeadBusy = false
       await afterLeadTurn($, memory, e.turnId, e.answer)
       await showCard($, memory)
+      void armKeeper($, memory)
       return next(e)
     }
     if (memory.geminiAgents.has(e.agentId)) await endGeminiRun($, memory, e.agentId, e.reason, e.answer)
     const d = memory.dispatches.get(e.agentId)
     if (d) {
+      await chargeHandOff($, memory, d, e.answer)
       await afterHelperRun($, memory, d, e.answer, e.reason === 'error')
       await syncRunning($, memory)
       await saveSession($, memory)
@@ -1641,6 +2025,24 @@ export const register: Register = on => {
     return result
   }).catch(($, e, next) => next(e))
 
+  // A compaction replaces the conversation with a summary: the notes the lead was given are gone with it, and the
+  // conversation is short again, so it is briefed anew only once that pays again.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
+      memory.noted = null
+      memory.briefed = null
+      memory.leadContext = result.tokensAfter ?? 0
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // Each request moves the prompt cache's lapse on; the keeper's timer follows it.
+  on('session.measure', async ($, e, next) => {
+    if (e.changed.includes('promptCache')) void armKeeper($, memory)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   // The session's file is marked ended; a /clear goes on under a new id, so its numbers start over.
   on('session.end', async ($, e, next) => {
     await saveSession($, memory, true)
@@ -1652,7 +2054,13 @@ export const register: Register = on => {
       memory.record = null
       memory.firstPrompt = null
       memory.startedAt = await $.clock.now()
+      memory.noted = null
+      memory.briefed = null
+      memory.leadContext = 0
+      memory.keepsNamed = false
     }
+    memory.keeper.timer?.cancel()
+    memory.keeper.timer = null
     return next(e)
   }).catch(($, e, next) => next(e))
 
@@ -1679,7 +2087,35 @@ export const register: Register = on => {
       return { text: await geminiCommand($, memory, arg.slice('gemini'.length).trim()), isTextDisplayOnly: true }
     }
     let note = ''
-    switch (arg) {
+    const at = /^at (always|(\d+(?:\.\d+)?)\s*(k|m)?)$/.exec(arg)
+    const warm = /^warm( (on|off|\d+))?$/.exec(arg)
+    if (at) {
+      const unit = at[3] === 'm' ? 1_000_000 : at[3] === 'k' ? 1_000 : 1
+      const briefAt = at[1] === 'always' ? 0 : Math.round(Number(at[2]) * unit)
+      await changeSettings($, s => ({ ...s, briefAt }))
+      memory.briefed = null
+      note =
+        briefAt > 0
+          ? `The lead is briefed on handing work off once its conversation passes ${kTokens(briefAt)} tokens.`
+          : 'The lead is briefed on handing work off from its first prompt, however short its conversation.'
+    } else if (warm) {
+      const asked = warm[2]
+      if (asked !== undefined) {
+        const count = asked === 'off' ? 0 : asked === 'on' ? KEEP_USER_DEFAULT : Math.min(KEEP_USER_MAX, Number(asked))
+        await changeSettings($, s => ({ ...s, warm: count }))
+        if (count === 0) {
+          memory.keeper.timer?.cancel()
+          memory.keeper.timer = null
+        } else void armKeeper($, memory)
+      }
+      const count = (await read($, settingsAtom)).warm
+      note =
+        count > 0
+          ? `Cache keeper on: shortly before the lead's prompt cache would lapse, one small request reads it, which costs a fortieth or less of writing the conversation again. Always while a helper runs or the lead is mid-turn, and up to ${count} time${count === 1 ? '' : 's'} in a row while the session waits on you.`
+          : 'Cache keeper off: the prompt cache lapses when the lead makes no request for its lifetime, and the next request writes the conversation again.'
+    }
+    // `at` and `warm` take a value, so they are read above; every other option is one of these words.
+    switch (at || warm ? 'status' : arg) {
       case 'on':
       case 'off':
         await changeSettings($, s => ({ ...s, enabled: arg === 'on' }))
@@ -1719,9 +2155,17 @@ export const register: Register = on => {
         await changeSettings($, s => ({ ...s, routeGeneral: arg === 'general on' }))
         note = `Routing of general-purpose subagents ${arg === 'general on' ? 'on' : 'off'}.`
         break
+      case 'named on':
+      case 'named off':
+        await changeSettings($, s => ({ ...s, routeNamed: arg === 'named on' }))
+        note =
+          arg === 'named on'
+            ? 'A general-purpose subagent the lead names a model for is sorted by its brief too, and never runs above that model. A brief that starts with "Needs <model>: <reason>", critical work, and a turn in which you name a model keep the named one.'
+            : 'A general-purpose subagent the lead names a model for runs on that model.'
+        break
       case 'ai':
       case 'rules':
-        await changeSettings($, s => ({ ...s, classifier: arg }))
+        await changeSettings($, s => ({ ...s, classifier: arg === 'ai' ? 'ai' : 'rules' }))
         note =
           arg === 'ai'
             ? 'Haiku now sorts general-purpose tasks and reviews expert requests.'
@@ -1820,6 +2264,13 @@ export const register: Register = on => {
             ⚠ {who} looks stuck on "{clip(shown.task.replace(/\s+/g, ' ').trim(), 50)}": {shown.evidence.join(', ')}.
           </Text>
           {answer && <Text dimColor>{answer.text ?? 'Asking Haiku why…'}</Text>}
+          {shown.kind === 'lead' && memory.leadContext >= 50_000 && (
+            <Text dimColor>
+              Switching models writes this conversation into the new model's cache once: {kTokens(memory.leadContext)} tokens, about{' '}
+              {formatUsd(rewriteUsd(to, memory.leadContext, memory.leadWrite))} on {LABEL[to]}.
+              {advisor ? ` Asking ${LABEL[advisor]} first costs a few cents.` : ''}
+            </Text>
+          )}
           <Box>
             {shown.kind === 'lead' && (
               <Button key="router-switch" variant="primary" label={`Switch to ${LABEL[to]}`} onPress={() => switchModel($, to)} />

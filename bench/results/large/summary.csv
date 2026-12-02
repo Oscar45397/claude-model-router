@@ -1,0 +1,7 @@
+task,kind,arm,runs,passed,avg_cost_usd,avg_wall_s,avg_opus_tokens,avg_sonnet_tokens,avg_haiku_tokens
+discounts-feature,feature across modules,off,2,2,0.46,36.5,238882,0,0
+discounts-feature,feature across modules,on,2,2,0.4526,32.6,173526,0,0
+test-suite,full test suite + fixes,off,2,2,0.6073,72.2,380038,0,0
+test-suite,full test suite + fixes,on,2,2,0.5494,54.0,299438,0,0
+todo-batch,8 independent items,off,2,2,0.451,31.9,268130,0,0
+todo-batch,8 independent items,on,2,2,0.5774,36.6,397106,72541,0

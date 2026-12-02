@@ -1,12 +1,12 @@
 # model-router
 
-A Claude Code mod that makes your session's model the **lead agent** and hands small work to cheaper helper subagents.
+A Claude Code mod that lowers what a long session costs. Your session's model is the **lead agent**; the router does three things for it, each only where it pays:
 
-- Typos, renames, string or number changes, imports and few-line edits go to a **Haiku** helper (about 40x cheaper than Opus).
-- Routine, well-scoped tasks such as a small feature, a bug with a known cause or tests go to a **Sonnet** helper (about 2x cheaper).
-- The lead keeps the hard, ambiguous and cross-cutting work. Helpers run in the background, so it keeps working while they fix the small things, then checks their reports.
+- **Keeps the lead's prompt cache from lapsing** while it waits on a helper or on you, so the next request reads the conversation instead of paying to write all of it again. In the sessions this was measured on, those re-writes were a sixth of everything the leads cost.
+- **Hands work to cheaper helpers once the conversation is long.** A **Haiku** helper takes lists of small edits and a **Sonnet** helper routine, well-scoped tasks. A hand-off has a price of its own (a helper's first request, a brief, a report, a check), so the lead is briefed on it only when its conversation is long enough for that to pay, with the break-even numbers for its own context.
+- **Starts subagents on the cheapest model that fits**, also when the lead named a dearer one, and moves one up by itself if it gets stuck.
 
-The lead's prompt cache stays warm, and each helper starts with a small, fresh context instead of the whole conversation.
+Nothing is added to the system prompt, so the router never costs you a prompt cache. What it reports as saved is net of everything it spent, and it says so when it cost more than it saved. See [What it costs and what it saves](#what-it-costs-and-what-it-saves).
 
 It works alongside [script-smith](https://github.com/Oscar45397/claude-script-smith), which keeps repetitive work off any model by having Claude write reusable scripts.
 
@@ -34,7 +34,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 The repository is public, so installing needs no GitHub account or credentials, only `git` on your machine.
 
-Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks module.
+Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks module. The cache keeper needs 2.1.334 or newer, the first version that reports when the prompt cache lapses; on older ones it does nothing and the rest works as described.
 
 ## What it does
 
@@ -48,14 +48,66 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
   | thorough | medium | high | high | high | xhigh |
 
   Your lead's own effort is left to you.
-- **A delegation section in the lead's system prompt**, telling it when to hand work off, how to write a brief that stands alone, when to do it itself, and when it may say a stronger model is needed. Its text depends only on the lead's model and your settings, so it does not change between requests and does not break the prompt cache.
-- **Routing of general-purpose subagents**: when the lead starts one without picking a model, Haiku sorts the task and the subagent runs on the cheapest tier that fits, never above the lead.
+- **Notes to the lead, never the system prompt**: what the lead needs to know reaches it as a note beside your prompt or a tool result, at the end of the conversation. The system prompt and the tools stay exactly as they were, so the prompt cache is never broken, in the lead or in any subagent.
+  - *At the first prompt*: a few lines on the expert (if you turned it on), the advisor, and how to say a stronger model is needed. A Fable lead with neither gets no note.
+  - *Once the conversation passes 100k tokens* (`/router at <n>k`, or `/router at always`): the briefing on handing work off, with what each request now costs and from how many requests of its own a hand-off to each helper is the cheaper way. It can arrive mid-turn, beside a tool result.
+  - *When the conversation has doubled since* (and grown by 100k tokens at least): a two-line reminder with the new numbers.
+  - After a compaction or `/clear` the notes are gone with the conversation, so they come again when they apply again.
+- **Routing of general-purpose subagents**: Haiku sorts the brief and the subagent runs on the cheapest tier that fits, never above the lead. This also covers subagents **the lead names a model for** (`/router named off` leaves those alone), never above the named model. A named model is kept when the brief starts with `Needs <model>: <reason>`, when the work is critical, when your prompt for that turn names a model, or once you have told the session which model its subagents run on. When a named model is lowered, the lead reads why on the Agent call.
+- **The cache keeper** (see [below](#the-cache-keeper)).
+- **A smaller compaction window for helpers**: the worker and the expert compact at 200k tokens and the Haiku helpers at 100k, so a long run does not re-read hundreds of thousands of tokens on every step.
 - **Learning that persists across sessions**. A helper counts as struggling when it:
   - gets stuck (see below), and the next tier takes over mid-run
   - hands the task back with `HANDOFF:`
   - gets the same brief again from the lead after it finished, or a brief saying its work was wrong ("redo", "still failing", "the helper missed…"). A follow-up that only touches the same files does not count, and neither does the same edit to a different file.
 
   Each struggle becomes a lesson, and similar tasks later start on the next tier up.
+
+### The cache keeper
+
+A lead's prompt cache lives an hour after its last request (five minutes on some plans). A request that comes later pays to write the whole conversation into the cache again, at twice the input price: 40 to 80 times what reading it costs. On a 300k-token Opus conversation that is about $2.40 instead of $0.06.
+
+Shortly before the cache would lapse (two minutes on the one-hour cache, 45 seconds on the five-minute one), the keeper makes one small request that reads it, which starts its life over. The request is a fork of the conversation as the lead last sent it: it adds nothing to the conversation, has no tools, and asks for the single word "ok".
+
+- **While the lead is sure to go on** (a helper or another subagent is still running, or the lead is mid-turn on a long tool call): up to 8 times in one wait.
+- **While the session waits on you**: up to 3 times in one wait (`/router warm <n>`, 0 to 12), so the cache outlives a lunch break and lapses when you are gone for the afternoon.
+- **Never** for a conversation under 30k tokens (cheap to write again), after you switched the session to another model, or with `/router warm off`.
+- **A fuse**: if a ping is ever not served from the cache, the keeper turns itself off for the rest of that session and says so, because pinging a cold cache costs what it was meant to save.
+
+Each ping costs one read of the conversation and comes off the savings at once. A re-write counts as avoided only when the lead's next request comes after the cache would have lapsed and still reads it. The first ping of a wait is shown in the transcript; `/router` has the totals:
+
+```
+Prompt cache kept warm: 1 ping · 1 re-write of the conversation avoided (~$2.34)
+```
+
+The keeper spends a little usage while nobody is typing. If you would rather it never did, `/router warm off`.
+
+### What it costs and what it saves
+
+Earlier versions priced every helper token at the lead's model and called the difference a saving. That overstated it: a helper's first request carries about 57k tokens of system prompt and tools before it has done anything, and the lead still writes a brief, reads a report and checks the result. From 0.11.0 the figures are net:
+
+- **A router helper** (quick-fix, worker, expert, Gemini wrapper): for each of its requests, what the lead would have paid for that step itself, with its own conversation behind it, less what the helper cost, less the hand-off (the brief, the report, and two or three lead requests around them).
+- **A sorted general-purpose subagent**: the same tokens at the model it would have run on, less what they cost on the model it ran on, less the Haiku call that sorted it.
+- **The router's own calls** (sorting, the expert reviewer, the advisor, cache pings) all come off.
+
+So a two-request typo fix handed off from a short conversation shows as costing more than it saved, and a twelve-request task handed off from a 400k-token conversation shows a real saving. From how many requests a hand-off pays (`hooks/economics.ts`, list prices, one-hour cache):
+
+| Lead conversation | Opus → Sonnet worker | Opus → Haiku quick-fix | Fable → Sonnet worker |
+| --- | --- | --- | --- |
+| 30k tokens | 12 requests | 2 | 6 |
+| 100k tokens | 8 | 2 | 5 |
+| 300k tokens | 6 | 2 | 5 |
+
+**Where the money went in the author's own sessions** (list prices, `bench/`; one person's use over a few weeks, so read it as a direction and not a promise):
+
+| | Share |
+| --- | --- |
+| Lead requests | 72% of everything spent; subagents the other 28% |
+| Whole-conversation re-writes after the lead's cache had lapsed | 17% of what the leads cost |
+| Keeper replayed over those sessions (8 pings while helpers ran, 3 while waiting) | half of those re-writes avoided, for pings costing a tenth of what they saved: 9% off the leads' cost, net |
+| Classifier replayed over the general-purpose subagents of those sessions | 1 in 8 would have started a tier lower: 4% off their cost |
+
+Choosing a cheaper model for a subagent is the small lever; not paying twice for the same conversation is the large one. The replays are estimates from recorded usage: the keeper replay assumes every ping is served from the cache, and the classifier replay assumes the cheaper model needs no more steps. Run the same scripts over your own transcripts to see your own split.
 
 ### Gemini helper (optional)
 
@@ -72,7 +124,7 @@ Requires Claude Code 2.1.330 or newer: older versions cannot run a mod's hooks m
 
 ### Routing by strength
 
-The Antigravity helper does not pick its model by difficulty alone. Haiku names three things for every brief, in the same one-line call: how hard it is, what **kind** of work it is (`ui`, `structured`, `refactor`, `debug`, `feature`, `script`, `docs`, `research`, `long`, `mechanical`), and whether it is **critical**. The **strengths sheet** in `hooks/routes.ts` then says which model does that kind of work best at that level, from published evidence ([docs/strengths.md](docs/strengths.md)). Kinds with no row of their own follow difficulty, as before: Hydrogen for routine work, Neon for hard work. Claude Opus and Sonnet 5.5 as Antigravity serves them (Google AI Pro and Ultra plans) are candidates too, so a kind where Claude is the stronger model still runs on your Google plan instead of your Claude usage. The lead sees a short version of the sheet in its instructions, so it knows which helper fits a task before it writes the brief.
+The Antigravity helper does not pick its model by difficulty alone. Haiku names three things for every brief, in the same one-line call: how hard it is, what **kind** of work it is (`ui`, `structured`, `refactor`, `debug`, `feature`, `script`, `docs`, `research`, `long`, `mechanical`), and whether it is **critical**. The **strengths sheet** in `hooks/routes.ts` then says which model does that kind of work best at that level, from published evidence ([docs/strengths.md](docs/strengths.md)). Kinds with no row of their own follow difficulty, as before: Hydrogen for routine work, Neon for hard work. Claude Opus and Sonnet 5.5 as Antigravity serves them (Google AI Pro and Ultra plans) are candidates too, so a kind where Claude is the stronger model still runs on your Google plan instead of your Claude usage. The lead sees a short version of the sheet in its briefing, so it knows which helper fits a task before it writes the brief.
 
 Per the evidence: hard UI work, refactors, debugging and docs go to Claude Opus 5.5 served by Antigravity; reading very large codebases and research go to Neon (then Carbon); routine features, tests, scripts and structured files show no clear winner, so they stay on the cheap default.
 
@@ -131,7 +183,7 @@ A stronger model always sounds like a good idea to the model asking for it, so e
 - **The expert** is refused unless the brief starts with `Why expert: <what was tried and what is beyond the lead>` and a cheap Haiku reviewer accepts that reason. The reviewer refuses vague reasons ("it is complex", "a stronger model is more capable") and refuses when unsure. At most two expert runs are allowed per lead turn.
 - **Above the lead's model**, a lesson must have been learned twice, and a helper must be plainly stuck: the same failure 4 times, or 3 times while most of its actions fail. One re-send or one ordinary stuck run only ever earns the lead's own tier.
 - **Lessons come back down**: after 3 clean, quick runs of a lifted task, its lesson drops a tier, so the cheaper model gets another go. A lesson seen only once fades after 30 days.
-- **Sorting general-purpose subagents** never sends one above the lead.
+- **Sorting general-purpose subagents** never sends one above the lead, or above the model the lead named for it.
 
 ### Suggesting a stronger model
 
@@ -143,7 +195,7 @@ When the session's own model looks stuck, the band above the prompt suggests mov
 
 A helper that fails at the highest tier it may use (a `HANDOFF:` or getting stuck, plus another signal) suggests turning on the expert. Each task gets one suggestion at most, and a lead on Fable is never told to go higher.
 
-A line above the prompt shows helpers per model, how many are running, estimated savings and lessons learned, with an Off button.
+A line above the prompt shows helpers per model, how many are running, cache re-writes avoided, the net estimate (saved, or how much more than without) and lessons learned, with an Off button. When the suggestion is to switch the session's model and the conversation is past 50k tokens, the band also says what the switch costs once: the whole conversation written into the new model's cache.
 
 ### Asking a stronger model instead of moving up
 
@@ -165,21 +217,26 @@ This is model-router's own advisor, not Claude Code's `/advisor`. The built-in o
 
 ```
 Helpers this session: 5 started · 1 running · 1 moved up
-Est. saved $0.280: helpers cost $0.100 where Opus would have cost ~$0.380
+Est. saved $2.61 net: the router cost $0.540 (helpers, hand-offs, its own calls) where Opus alone would have spent ~$3.15
+Prompt cache kept warm: 2 pings · 1 re-write of the conversation avoided (~$2.34)
 
 Where the savings went
-  Haiku   ███████████░░░░░  66%  saved $0.184 · 3 helpers · ~174k tokens
-  Sonnet  █████░░░░░░░░░░░  34%  saved $0.095 · 2 helpers · ~174k tokens
+  Sonnet  ████████████████ 100%  saved $0.410 · 2 helpers · ~310k tokens
+  Haiku   cost $0.016 more · 3 helpers · ~105k tokens
 
 Running now
   Sonnet  Add a retry to the uploader               0 steps · 2m
 
 Sessions
-  ● this session  demo · 5 helpers · saved $0.280 · 1 running
+  ● this session  demo · 5 helpers · saved $2.61 · 1 running
   ● 3m ago        website · 5 helpers · saved $1.50 · 2 running
-    yesterday     game · 5 helpers · saved $1.50
-  All 3 sessions since 28 Nov: 15 helpers · est. saved $3.28 (helpers cost $0.500)
+    yesterday     game · 2 helpers · cost $0.021 more
+  All 3 sessions since 28 Nov: 12 helpers · est. saved $4.09 net (the router cost $1.12)
+
+Helpers on (Opus lead) · briefing from 100k tokens · cache keeper on (3) · expert off · advisor on · effort balanced · 4 lessons learned
 ```
+
+A tier or a session where the hand-offs cost more than they saved says so (`cost $0.016 more`) and is not hidden in the total.
 
 - **Running now** lists every subagent of this session that is still running, the router's helpers with their steps and any other (such as `Explore`) by its type.
 - **Sessions** covers the other sessions too, the ones open now and the ones before. ● marks a session with helpers running. Each session keeps its totals in a file of its own under `~/.claude/model-router/sessions/`, so sessions running at the same time never overwrite each other. A session with helpers running writes at least once a minute, and one that has not written for 10 minutes no longer counts as running.
@@ -233,7 +290,10 @@ With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop 
 | `/router moves` | Each move to a stronger model, with the rule and the facts |
 | `/router usage` | Helper runs per model and kind of work over 7 and 30 days, the Google/Claude split, and what was learned per model |
 | `/router-ask <question>` | Haiku explains the moves up from those facts (also `/router ask <question>`) |
-| `/router on` / `off` | Turn helpers and delegation on or off |
+| `/router on` / `off` | Turn the router on or off: helpers, notes, sorting and the cache keeper |
+| `/router at <n>k` / `at always` | From how long a conversation the lead is briefed on handing work off (default 100k tokens) |
+| `/router warm <n>` / `warm on` / `warm off` | The cache keeper: how many times in a row it reads the cache while the session waits on you (default 3, 0 to 12), or off |
+| `/router named on` / `off` | Also sort general-purpose subagents the lead names a model for (on by default), or leave those alone |
 | `/router advisor on` / `off` | Let a stuck or unsure model ask a stronger one and keep its task (on by default) |
 | `/router up opus` / `up fable` / `up off` | Allow an expert helper above your session's model, reviewed per request |
 | `/router effort lean` / `balanced` / `thorough` | How hard helpers think on each tier |
@@ -247,12 +307,14 @@ With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop 
 | `/router forget` | Clear the lessons |
 | `/router reset` | Reset this session's stats |
 
-Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they stand in for how much of your usage limit you save.
+Savings are net estimates at Anthropic's list API prices, and can be negative. On a Pro or Max plan they stand in for how much of your usage limit you save.
 
 ## Files
 
-- `hooks/register.tsx`: the hooks (system prompt, subagent spawns, steps, tool calls, the band, `/router`)
-- `hooks/helpers.ts`: the helper definitions and the delegation instructions
+- `hooks/register.tsx`: the hooks (prompts, subagent spawns, steps, tool calls, compaction, the cache keeper's timer, the band, `/router`)
+- `hooks/helpers.ts`: the helper definitions and the notes the lead reads (first note, briefing, reminder)
+- `hooks/economics.ts`: the cost model: what a lead request, a hand-off and a cache re-write cost, and from how many requests a hand-off pays
+- `hooks/keeper.ts`: the cache keeper's rules: when it reads the cache, how often, and what counts as a hit
 - `hooks/learn.ts`: lessons, task matching, struggle thresholds, evidence for suggestions
 - `hooks/struggle.ts`: what counts as stuck, as opposed to busy
 - `hooks/reuse.ts`: when a follow-up goes to a finished helper, and the message it gets
@@ -271,6 +333,12 @@ Savings are estimates at Anthropic's list API prices. On a Pro or Max plan they 
 - `hooks/advise.ts`: the advisor: whom a model asks, the `ask` tool, and what the stronger model reads
 - `hooks/card.ts`, `hooks/overlay.tsx`: the overlay add-on card, its settings and the summary check
 - `tests/router.test.tsx`, `tests/overlay.test.tsx`: run with `claude plugin test .`
+- `bench/`: the measurements behind the numbers above, read from your own transcripts under `~/.claude/projects` (no model calls unless noted):
+  - `analyze_sessions.py`: what leads and subagents cost, per request
+  - `idle_rewrites.py`: cache re-writes after idle gaps, and a replay of the keeper over them (`--list` for each re-write)
+  - `classify_history.py`: the router's own classifier over past general-purpose briefs (asks Haiku once per brief; `--summary` asks nothing)
+  - `simulate_compaction.py`: what a smaller compaction window would have saved on past helper runs
+  - `run.py`: an A/B run of fixed tasks with the router on and off (`--suite small|large`; paid, headless)
 
 ## License
 

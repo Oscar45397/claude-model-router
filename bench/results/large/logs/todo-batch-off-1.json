@@ -1,0 +1,25 @@
+{
+ "record": {
+  "task": "todo-batch",
+  "kind": "8 independent items",
+  "arm": "off",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.45627380000000006,
+  "by_model": {
+   "opus": {
+    "tokens": 238901,
+    "output": 3746,
+    "cost": 0.45627380000000006
+   }
+  },
+  "turns": 4,
+  "wall_s": 34.4,
+  "is_error": false,
+  "at": "2026-12-02T20:51:23"
+ },
+ "result": "All 8 items are done, and all 16 tests pass with `python3 -m unittest discover -s tests -t .`.\n\n1. **Spelling:** \"recieve\" is now \"receive\" in `README.md` and in the empty-orders message in `shop/cli.py`. No other copies remain.\n2. **Rename:** `calc_totl` is now `calc_total` where it's defined in `shop/storage.py` and where `shop/cli.py` imports and calls it.\n3. **Dates:** `parse_date` now splits on `-`, so `2026-1-5` and `2026-01-17` both work. `python3 -m shop.cli report` runs without crashing and shows revenue of 10.5. I also added a test for an unpadded date in `tests/test_storage.py`.\n4. **`median`:** added to `shop/stats.py`. It takes any iterable, averages the two middle values when the count is even, and raises `ValueError` on empty input.\n5. **`Inventory.remove`:** raises `ValueError` when `qty` is zero or negative, the same check `add` already does.\n6. **`report --json`:** prints `{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}`. If there are no orders, it prints empty totals and a revenue of 0 rather than the \"No orders\" message.\n7. **`skus`:** prints `APL`, `BAN` and `CHR`, one per line. The usage message now lists both commands.\n8. **New test files:** `tests/test_stats.py` has 7 tests (median and mean) and `tests/test_inventory.py` has 7 tests.\n\nNothing is committed yet.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           | 23 +++++++++++++++++------\n shop/inventory.py     |  2 ++\n shop/stats.py         | 11 +++++++++++\n shop/storage.py       |  6 +++---\n tests/test_storage.py |  3 +++\n 6 files changed, 37 insertions(+), 10 deletions(-)\n"
+}

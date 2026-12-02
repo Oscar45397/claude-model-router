@@ -3,8 +3,9 @@ import type { EngineInterface } from 'claude-code'
 import type { EffortLevel, EffortPreset, HelperRole, RouterTier } from '../types'
 import { LABEL, rank } from './classify'
 import { ASK_TOOL } from './advise'
-import { GEMINI, GEMINI_PROMPT } from './gemini'
-import { FAMILY, timesCheaper } from './pricing'
+import { GEMINI, GEMINI_PROMPT, GEMINI_TYPE } from './gemini'
+import { breakEvenSteps, kTokens, rereadUsd } from './economics'
+import { FAMILY, formatUsd } from './pricing'
 
 export type HelperSpec = Parameters<EngineInterface['agent']['register']>[0]
 
@@ -91,6 +92,15 @@ How to work:
 Reply with what you found, what you changed (files), how you verified it, and any decision the lead or the user still has to make. Keep it as short as the lead needs to act on it.
 If the brief lacks something you need, make your last line: HANDOFF: <what is missing>`
 
+/**
+ * Where a helper compacts its own conversation. Every request re-reads the
+ * conversation, so a helper left to grow pays for it on each step: replaying
+ * real runs (bench/simulate_compaction.py) put the cheapest window between
+ * 200K and 300K tokens. Haiku's price rises fivefold past 100K, so it stays under.
+ */
+export const HELPER_WINDOW = 200_000
+export const HAIKU_WINDOW = 100_000
+
 /** The Gemini helper: a Haiku that hands the task to `agy -p` and checks what came back, never doing it itself. */
 export function geminiSpec(isBackground: boolean): HelperSpec {
   return {
@@ -101,6 +111,7 @@ export function geminiSpec(isBackground: boolean): HelperSpec {
     model: 'haiku',
     effort: 'low',
     disallowedTools: ['Agent', 'Task', 'Edit', 'Write', 'NotebookEdit'],
+    autoCompactWindow: HAIKU_WINDOW,
     ...(isBackground ? ({ background: true } as const) : {}),
   }
 }
@@ -117,6 +128,7 @@ export function helperSpecs(isBackground: boolean): HelperSpec[] {
       model: 'haiku',
       effort: EFFORT.balanced.haiku,
       disallowedTools: noNesting,
+      autoCompactWindow: HAIKU_WINDOW,
       ...background,
     },
     {
@@ -127,6 +139,7 @@ export function helperSpecs(isBackground: boolean): HelperSpec[] {
       model: 'sonnet',
       effort: EFFORT.balanced.sonnet,
       disallowedTools: noNesting,
+      autoCompactWindow: HELPER_WINDOW,
       ...background,
     },
     {
@@ -137,6 +150,7 @@ export function helperSpecs(isBackground: boolean): HelperSpec[] {
       model: 'opus',
       effort: EXPERT_EFFORT.balanced,
       disallowedTools: noNesting,
+      autoCompactWindow: HELPER_WINDOW,
       ...background,
     },
   ]
@@ -146,69 +160,138 @@ export function helperSpecs(isBackground: boolean): HelperSpec[] {
 export const timesDearer = (lead: RouterTier, strong: RouterTier): number =>
   Math.max(1, Math.round(FAMILY[strong].output / FAMILY[lead].output))
 
+/** A brief that starts with this line keeps the model the lead named for a general-purpose subagent. */
+export const NEEDS_MODEL = /^\s*Needs\s+(haiku|sonnet|opus|fable)\b\s*:\s*\S/i
+
+/** What the lead's notes are built from: its model, how long its conversation is, and what is on. */
+export type NoteInput = {
+  lead: RouterTier
+  /** The lead's own model id, for its prices. */
+  leadModel: string
+  /** Tokens in the lead's conversation now. */
+  context: number
+  /** What a cache write costs the lead, as a multiple of its input price. */
+  write: number
+  isBackground: boolean
+  /** Whether the lead has the Agent tool. */
+  canDelegate: boolean
+  upTo: RouterTier | null
+  advisor: RouterTier | null
+  geminiLine: string | null
+  /** The router sorts general-purpose subagents by their brief, and those the lead names a model for. */
+  sortsGeneral: boolean
+  sortsNamed: boolean
+}
+
+const hasExpertFor = (i: Pick<NoteInput, 'canDelegate' | 'upTo' | 'lead'>): boolean =>
+  i.canDelegate && i.upTo !== null && rank(i.upTo) > rank(i.lead)
+
+const perRequest = (i: Pick<NoteInput, 'leadModel' | 'context'>): string => formatUsd(rereadUsd(i.leadModel, i.context))
+
+function expertText(i: NoteInput, hasCheap: boolean): string | null {
+  const up = i.upTo
+  if (!up || !hasExpertFor(i)) return null
+  return `A stronger helper is available: ${EXPERT_TYPE} (${LABEL[up]}, about ${timesDearer(i.lead, up)}x what you cost). Use it only for the parts you are not confident you can do well yourself: a failure you could not explain after a real attempt, a design decision with lasting consequences, security, concurrency, or a hard algorithm. Do the rest yourself${hasCheap ? ' or with the cheaper helpers' : ''}, and give the expert a brief with everything it needs, since it sees none of this conversation.
+Start every expert brief with the line "Why expert: <what you tried and what specifically is beyond you>". A reviewer checks that line and refuses vague reasons such as "it is complex" or "a stronger model is more capable"; at most two expert runs are allowed per turn.`
+}
+
+const advisorText = (advisor: RouterTier): string =>
+  `When you are stuck (the same error keeps coming back, an approach is not converging) or face a decision you are not confident about, call ${ASK_TOOL} first: ${LABEL[advisor]} answers from your question, the exact error and the lines you include, and you carry on with the task yourself. It costs a few cents, far less than moving the session to a stronger model. At most two questions per turn; never for routine steps.`
+
+const strongerText = (advisor: RouterTier | null): string =>
+  `If, after a real attempt${advisor ? ` and a question to ${LABEL[advisor]}` : ''}, part of the work is beyond what you can do reliably, say what you tried and what specifically is beyond you, and end your message with the line "Stronger model suggested: <that reason>". The user then sees a suggestion to move up a model. Being more capable is not a reason on its own: most tasks do not need a stronger model, so only do this when you have tried and are stuck.`
+
+const HEAD = 'model-router (a note for you, the lead agent; the user does not see it).'
+
+/** Below this the briefing names no token count or price for the conversation. */
+const BRIEF_FIGURES_FROM = 20_000
+
 /**
- * The system-prompt section that makes the session's model the lead: what to
- * hand off, to which helper, and how. Null when no helper is worth offering.
- * Its text depends only on the lead's tier, the background setting and the
- * expert tier, so it stays the same request after request and the prompt
- * cache holds.
+ * What the lead reads beside its first prompt: only what holds whatever the
+ * size of its conversation. The expert the person turned on, the advisor, and
+ * how to say a stronger model is needed. Null on a lead none of that applies
+ * to, so most Fable sessions start with no note at all.
  */
-export function delegationSection(
-  lead: RouterTier,
-  isBackground: boolean,
-  upTo: RouterTier | null = null,
-  canDelegate = true,
-  advisor: RouterTier | null = null,
-  geminiLine: string | null = null,
-): string | null {
-  const cheap: string[] = []
-  if (!canDelegate) {
-    // No Agent tool: only the note on asking for a stronger model applies.
-  } else if (rank(lead) > rank('haiku')) {
-    cheap.push(
-      `- ${QUICK_FIX_TYPE} (Haiku, about ${timesCheaper(lead, 'haiku')}x cheaper than you): small, fully specified changes. A typo, a rename, a string, number or color change, an import, a few-line edit. One helper can take a short list of them in one brief.`,
+export function leadNoteText(i: NoteInput): string | null {
+  const parts: string[] = []
+  const expert = expertText(i, false)
+  if (expert) parts.push(expert)
+  if (i.advisor) parts.push(advisorText(i.advisor))
+  if (rank(i.lead) < rank('fable')) parts.push(strongerText(i.advisor))
+  return parts.length === 0 ? null : `${HEAD}\n\n${parts.join('\n\n')}`
+}
+
+/** The cheaper helpers a lead on `i.lead` can use, each with the point from which it pays. */
+function cheapLines(i: NoteInput): string[] {
+  const lines: string[] = []
+  if (!i.canDelegate) return lines
+  if (rank(i.lead) > rank('haiku')) {
+    const from = breakEvenSteps(i.lead, 'haiku', i.context, i.write)
+    lines.push(
+      `- ${QUICK_FIX_TYPE} (Haiku): small, fully specified changes, best as a short list in one brief: typos, renames, string, number or color changes, imports, few-line edits.${from ? ` Cheaper than doing it yourself from about ${from} requests of your own.` : ''}`,
     )
   }
-  if (canDelegate && rank(lead) > rank('sonnet')) {
-    cheap.push(
-      `- ${WORKER_TYPE} (Sonnet, about ${timesCheaper(lead, 'sonnet')}x cheaper than you): one routine, well-scoped task. A small feature, a bug with a known cause, tests for existing code, edits across a few files.`,
+  if (rank(i.lead) > rank('sonnet')) {
+    const from = breakEvenSteps(i.lead, 'sonnet', i.context, i.write)
+    lines.push(
+      `- ${WORKER_TYPE} (Sonnet): one routine, well-scoped task: a small feature, a bug with a known cause, tests for existing code, edits across a few files, or reading and searching a lot of code, logs or docs for a short answer.${from ? ` Cheaper from about ${from} requests of your own.` : ''}`,
     )
   }
-  if (canDelegate && geminiLine) cheap.push(geminiLine)
-  const hasExpert = canDelegate && upTo !== null && rank(upTo) > rank(lead)
-  const canAskStronger = rank(lead) < rank('fable')
-  if (cheap.length === 0 && !hasExpert && !canAskStronger && !advisor) return null
+  if (i.geminiLine) lines.push(i.geminiLine)
+  return lines
+}
 
-  const parallel = isBackground
-    ? 'Helpers run in the background: send independent ones together, keep working on the hard part, and read their reports as they come back.'
-    : 'Send independent ones together in one message so they run side by side.'
-
-  const parts = [`# Delegating to helpers\n\nYou are the lead agent on ${LABEL[lead]}.`]
-  const hasHelpers = cheap.length > 0 || hasExpert
-  if (cheap.length > 0) {
-    parts.push(`Cheaper helpers are available through the Agent tool:
-${cheap.join('\n')}
-
-When the work includes such tasks (a typo you spot, items on a todo list, follow-ups after a bigger change), hand them to a helper instead of doing them yourself, and keep the hard, ambiguous or cross-cutting work for yourself. ${parallel}`)
+/**
+ * The lead's briefing on handing work off, given once its conversation is
+ * long enough for that to pay. It reaches the lead beside a prompt or a tool
+ * result, at the end of the conversation, so the system prompt and the prompt
+ * cache stay exactly as they were. Null when no cheaper helper exists for it.
+ */
+export function briefingText(i: NoteInput): string | null {
+  const cheap = cheapLines(i)
+  if (cheap.length === 0) return null
+  const parallel = i.isBackground
+    ? 'Send independent helpers together in one message: they run in the background, so keep working on the hard part and read their reports as they come back.'
+    : 'Send independent helpers together in one message so they run side by side.'
+  // With `/router at always` the briefing can come while the conversation is still short: no figures then, they would read as zero.
+  const opening =
+    i.context >= BRIEF_FIGURES_FROM
+      ? `This conversation is now about ${kTokens(i.context)} tokens, and every request you make re-reads all of it: about ${perRequest(i)} a request on ${LABEL[i.lead]} before it does anything, and what a tool returns stays in it for the rest of the session. A helper starts from an empty conversation on a cheaper model, so from here on handing work off saves usage when the work takes more than a few requests.`
+      : `Every request you make re-reads this whole conversation, and what a tool returns stays in it for the rest of the session. A helper starts from an empty conversation on a cheaper model, so handing work off saves usage when the work takes more than a few requests, and more the longer this session runs.`
+  const parts = [
+    `${HEAD} ${opening} Through the Agent tool:
+${cheap.join('\n')}`,
+    `Keep for yourself what takes one or two tool calls, lines you are editing right now, and anything that depends on judgment from this conversation: a hand-off costs you a brief, a report to read and a check, so it does not pay for a single small edit.`,
+    `How: write each brief so it stands alone (the exact files, what to change, how to check it). ${parallel} Leave the Agent tool's model and effort unset for these helpers: the router picks both. Check a helper's report, and the diff when it matters, before you tell the user something is done. A report that ends with a HANDOFF line means the helper could not finish: do it yourself or send it to a stronger helper. When you send work again because a helper got it wrong, say so in the brief.
+A subagent pays for its own conversation on every request too, so give separate parts of a big job to separate helpers rather than one that runs for hundreds of steps.`,
+  ]
+  if (i.sortsGeneral) {
+    parts.push(
+      `For general-purpose subagents the router reads the brief and starts them on the cheapest model that fits${i.sortsNamed ? ', also when you name a model, and never above the one you named' : ''}; one that gets stuck moves up by itself.${i.sortsNamed ? ' If a subagent really needs a particular model, start its brief with "Needs <model>: <reason>" and the router leaves it alone.' : ''}`,
+    )
   }
-  if (hasExpert && upTo) {
-    parts.push(`A stronger helper is available too: ${EXPERT_TYPE} (${LABEL[upTo]}, about ${timesDearer(lead, upTo)}x what you cost). Use it only for the parts you are not confident you can do well yourself: a failure you could not explain after a real attempt, a design decision with lasting consequences, security, concurrency, or a hard algorithm. Do the rest of the work yourself${cheap.length > 0 ? ' or with the cheaper helpers' : ''}, and give the expert a brief with everything it needs, since it sees none of this conversation.
-
-Start every expert brief with the line "Why expert: <what you tried and what specifically is beyond you>". A reviewer checks that line and refuses vague reasons such as "it is complex" or "a stronger model is more capable"; at most two expert runs are allowed per turn.`)
-  }
-  if (hasHelpers) {
-    parts.push(`Write each brief so it stands alone: the exact files, what to change, and how to check it.
-Do it yourself instead when the change is quicker to make than to describe, when it touches lines you are editing right now, or when it depends on judgment from this conversation.
-Leave the Agent tool's model and effort unset for these helpers: the router picks both.
-Before you tell the user something is done, check the helper's report, and the diff when it matters. A report that ends with a HANDOFF line means the helper could not finish: do it yourself or send it to a stronger helper.
-A follow-up on files a helper just worked on may be passed to that helper instead of a new one, since it still has them loaded: the Agent call then says so, and the report comes back as usual. When you send work again because a helper got it wrong, say so in the brief, so it goes to a stronger helper instead.`)
-  }
-  if (advisor) {
-    parts.push(`When you are stuck (the same error keeps coming back, an approach is not converging) or face a decision you are not confident about, call ${ASK_TOOL} first: ${LABEL[advisor]} answers from your question, the exact error and the lines you include, and you carry on with the task yourself. It costs a few cents, far less than moving the session to a stronger model. At most two questions per turn; never for routine steps.`)
-  }
-  if (canAskStronger) {
-    parts.push(`If, after a real attempt${advisor ? ` and a question to ${LABEL[advisor]}` : ''}, part of the work is beyond what you can do reliably, say what you tried and what specifically is beyond you, and end your message with the line "Stronger model suggested: <that reason>". The user then sees a suggestion to move up a model. Being more capable is not a reason on its own: most tasks do not need a stronger model, so only do this when you have tried and are stuck.`)
-  }
-
+  const expert = expertText(i, true)
+  if (expert) parts.push(expert)
+  if (i.advisor) parts.push(advisorText(i.advisor))
+  if (rank(i.lead) < rank('fable')) parts.push(strongerText(i.advisor))
   return parts.join('\n\n')
+}
+
+/** A short reminder once the conversation has grown a good deal since the briefing: the numbers moved. */
+export function reminderText(i: NoteInput): string | null {
+  if (!i.canDelegate || rank(i.lead) <= rank('haiku')) return null
+  const haiku = breakEvenSteps(i.lead, 'haiku', i.context, i.write)
+  const sonnet = rank(i.lead) > rank('sonnet') ? breakEvenSteps(i.lead, 'sonnet', i.context, i.write) : null
+  const helpers = [
+    sonnet ? `${WORKER_TYPE} (Sonnet) is the cheaper way for work you would spend about ${sonnet} or more requests on` : null,
+    haiku ? `${QUICK_FIX_TYPE} (Haiku) for a list of small edits (from about ${haiku} requests)` : null,
+    i.geminiLine ? `${GEMINI_TYPE} for self-contained tasks, on the user's Google plan` : null,
+  ].filter((t): t is string => t !== null)
+  if (helpers.length === 0) return null
+  return `${HEAD} This conversation has grown to about ${kTokens(i.context)} tokens: each request of yours now costs about ${perRequest(i)} before it does anything. ${helpers.join(', ')}. A helper that reads or searches for you also keeps what it reads out of this conversation.`
+}
+
+/** What the lead reads on an Agent call whose named model the router lowered. */
+export function loweredText(named: RouterTier, ran: RouterTier, reason: string): string {
+  return `model-router: this subagent runs on ${LABEL[ran]} instead of the ${LABEL[named]} you named, because its brief reads as work ${LABEL[ran]} does well (${reason}). It moves up to ${LABEL[named]} by itself if it gets stuck. To keep a named model, start the brief with "Needs ${named}: <reason>".`
 }

@@ -95,6 +95,10 @@ export function readStats(v: unknown): RouterStats {
     advised: num(s.advised),
     savedUsd: num(s.savedUsd),
     spentUsd: num(s.spentUsd),
+    pings: num(s.pings),
+    kept: num(s.kept),
+    keptUsd: num(s.keptUsd),
+    lowered: num(s.lowered),
     savedByTier: tiersOf(s.savedByTier),
     tokensByTier: tiersOf(s.tokensByTier),
   }
@@ -162,9 +166,19 @@ function moneyLine(stats: RouterStats, lead: RouterTier | null): string | null {
   const would = stats.savedUsd + stats.spentUsd
   const on = lead ? LABEL[lead] : 'your model'
   if (stats.savedUsd >= 0) {
-    return `Est. saved ${formatUsd(stats.savedUsd)}: helpers cost ${formatUsd(stats.spentUsd)} where ${on} would have cost ~${formatUsd(would)}`
+    return `Est. saved ${formatUsd(stats.savedUsd)} net: the router cost ${formatUsd(stats.spentUsd)} (helpers, hand-offs, its own calls) where ${on} alone would have spent ~${formatUsd(would)}`
   }
-  return `Est. ${formatUsd(-stats.savedUsd)} more than ${on} alone: helpers cost ${formatUsd(stats.spentUsd)}, ${on} ~${formatUsd(would)}`
+  return `Est. ${formatUsd(-stats.savedUsd)} more than ${on} alone: the router cost ${formatUsd(stats.spentUsd)} (helpers, hand-offs, its own calls), ${on} alone ~${formatUsd(Math.max(0, would))}`
+}
+
+/** What the cache keeper did: pings made, and whole-conversation re-writes they avoided. */
+function keeperLine(stats: RouterStats): string | null {
+  if (stats.pings === 0) return null
+  const kept =
+    stats.kept > 0
+      ? `${plural(stats.kept, 're-write')} of the conversation avoided (~${formatUsd(stats.keptUsd)})`
+      : 'no re-write avoided yet'
+  return `Prompt cache kept warm: ${plural(stats.pings, 'ping')} · ${kept}`
 }
 
 function tierRows(stats: RouterStats): string[] {
@@ -223,7 +237,8 @@ function allLine(sessions: readonly RouterSessionRecord[]): string {
   const saved = sessions.reduce((n, r) => n + r.stats.savedUsd, 0)
   const spent = sessions.reduce((n, r) => n + r.stats.spentUsd, 0)
   const since = Math.min(...sessions.map(r => r.startedAt || r.updatedAt))
-  return `All ${plural(sessions.length, 'session')} since ${dayOf(since)}: ${plural(helpers, 'helper')} · est. saved ${formatUsd(saved)} (helpers cost ${formatUsd(spent)})`
+  const net = saved >= 0 ? `est. saved ${formatUsd(saved)} net` : `est. ${formatUsd(-saved)} more than without it`
+  return `All ${plural(sessions.length, 'session')} since ${dayOf(since)}: ${plural(helpers, 'helper')} · ${net} (the router cost ${formatUsd(spent)})`
 }
 
 export type SummaryInput = {
@@ -257,6 +272,8 @@ export function summaryText(i: SummaryInput): string {
   const lines = [`Helpers this session: ${counts.join(' · ')}`]
   const money = moneyLine(s, i.lead)
   if (money) lines.push(money)
+  const keeper = keeperLine(s)
+  if (keeper) lines.push(keeper)
 
   const tiers = tierRows(s)
   if (tiers.length > 0) lines.push('', 'Where the savings went', ...tiers)
@@ -274,7 +291,7 @@ export function summaryText(i: SummaryInput): string {
   const st = i.settings
   lines.push(
     '',
-    `Helpers ${st.enabled ? 'on' : 'off'}${i.lead ? ` (${LABEL[i.lead]} lead)` : ''} · expert ${st.upTo ? `up to ${LABEL[st.upTo]}` : 'off'} · advisor ${st.advisor ? 'on' : 'off'} · effort ${st.effort} · ${plural(i.lessonCount, 'lesson')} learned`,
+    `Helpers ${st.enabled ? 'on' : 'off'}${i.lead ? ` (${LABEL[i.lead]} lead)` : ''} · briefing ${st.briefAt > 0 ? `from ${kTokens(st.briefAt)} tokens` : 'always'} · cache keeper ${st.warm > 0 ? `on (${st.warm})` : 'off'} · expert ${st.upTo ? `up to ${LABEL[st.upTo]}` : 'off'} · advisor ${st.advisor ? 'on' : 'off'} · effort ${st.effort} · ${plural(i.lessonCount, 'lesson')} learned`,
     '/router sessions · /router moves · /router-ask <question> about a move up · /router status for settings',
   )
   return lines.join('\n')

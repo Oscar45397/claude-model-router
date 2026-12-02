@@ -1,0 +1,30 @@
+{
+ "record": {
+  "task": "todo-batch",
+  "kind": "8 independent items",
+  "arm": "on",
+  "rep": 1,
+  "model": "opus",
+  "passed": true,
+  "check_error": null,
+  "cost_usd": 0.6615656000000001,
+  "by_model": {
+   "opus": {
+    "tokens": 430855,
+    "output": 3159,
+    "cost": 0.5105442
+   },
+   "sonnet": {
+    "tokens": 145082,
+    "output": 1638,
+    "cost": 0.1510214
+   }
+  },
+  "turns": 8,
+  "wall_s": 35.5,
+  "is_error": false,
+  "at": "2026-12-02T20:51:24"
+ },
+ "result": "All 8 items are done and the full test suite passes: 13 tests with `python3 -m unittest discover -s tests -t .`. I haven't committed anything.\n\n1. **Spelling:** \"recieve\" is now \"receive\" in `README.md` and in the CLI's \"empty\" message.\n2. **Rename:** `calc_totl` is now `calc_total` in `shop/storage.py` and `shop/cli.py`.\n3. **Date fix:** `parse_date` now splits on `-`, so dates like `2026-1-5` work. `python3 -m shop.cli report` runs again (revenue 10.5), and I added an `test_unpadded` test to `tests/test_storage.py`.\n4. **`median`:** added to `shop/stats.py`. It averages the two middle values when the count is even and raises `ValueError` on empty input.\n5. **`Inventory.remove`:** now raises `ValueError` when qty is 0 or negative, before it checks stock.\n6. **`report --json`:** prints `{\"totals\": {\"APL\": 4, \"BAN\": 18, \"CHR\": 40}, \"revenue\": 10.5}`.\n7. **`skus` command:** prints APL, BAN and CHR, one per line.\n8. **New tests:** `tests/test_stats.py` has 5 tests and `tests/test_inventory.py` has 6.\n\nA helper did items 4, 5 and 8; I checked its changes before running the tests.",
+ "diffstat": " README.md             |  2 +-\n shop/cli.py           | 25 +++++++++++++++++++------\n shop/inventory.py     |  2 ++\n shop/stats.py         | 10 ++++++++++\n shop/storage.py       |  6 +++---\n tests/test_storage.py |  3 +++\n 6 files changed, 38 insertions(+), 10 deletions(-)\n"
+}

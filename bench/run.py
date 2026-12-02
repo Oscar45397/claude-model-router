@@ -41,10 +41,10 @@ SUFFIX = (
     "(`python3 -m unittest discover -s tests -t .`); pytest is not installed. "
     "Finish all the work, including anything you hand to helpers, before your final answer."
 )
+# Since 0.11.0 the router adds nothing to the system prompt, so the arms are told apart by its helper types.
 PROBE = (
-    'Answer in one line only: does your system prompt contain a section titled "Delegating to '
-    'helpers", and is a subagent type named model-router:quick-fix available to you? '
-    "Format exactly: SECTION=yes|no AGENT=yes|no"
+    "Answer in one line only: is a subagent type named model-router:quick-fix available to you? "
+    "Format exactly: AGENT=yes|no"
 )
 lock = threading.Lock()
 
@@ -182,12 +182,19 @@ def main():
     ap.add_argument("--skip-probe", action="store_true")
     ap.add_argument("--summary", action="store_true", help="only summarize existing results")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--suite", default="small", choices=["small", "large"],
+                    help="small: tasks.json -> results/; large: tasks-large.json -> results/large/")
     args = ap.parse_args()
 
-    RESULTS.mkdir(exist_ok=True)
+    global RESULTS, RESULTS_FILE, LOG_DIR
+    if args.suite == "large":
+        RESULTS = HERE / "results" / "large"
+        RESULTS_FILE, LOG_DIR = RESULTS / "results.jsonl", RESULTS / "logs"
+
+    RESULTS.mkdir(parents=True, exist_ok=True)
     if args.summary:
         return summarize()
-    tasks = json.loads((HERE / "tasks.json").read_text())
+    tasks = json.loads((HERE / ("tasks-large.json" if args.suite == "large" else "tasks.json")).read_text())
     if args.tasks:
         tasks = [t for t in tasks if t["id"] in args.tasks]
     done = {(r["task"], r["arm"], r["rep"]) for r in load_results()}
@@ -206,7 +213,7 @@ def main():
             if err:
                 sys.exit(f"probe failed for arm {arm}: {text}")
             want = "yes" if arm == "on" else "no"
-            if f"SECTION={want}" not in text.replace(" ", ""):
+            if f"AGENT={want}" not in text.replace(" ", ""):
                 sys.exit(f"arm {arm} does not look like router {arm}: {text}")
 
     failed = 0

@@ -26,6 +26,10 @@ const stats = (over: Partial<RouterStats> = {}): RouterStats => ({
   advised: 0,
   savedUsd: 0,
   spentUsd: 0,
+  pings: 0,
+  kept: 0,
+  keptUsd: 0,
+  lowered: 0,
   savedByTier: tiers(),
   tokensByTier: tiers(),
   ...over,
@@ -38,6 +42,9 @@ const settings = (over: Partial<RouterSettings> = {}): RouterSettings => ({
   effort: 'balanced',
   advisor: true,
   gemini: true,
+  briefAt: 100_000,
+  routeNamed: true,
+  warm: 3,
   ...over,
 })
 const textOf = (l: string | { text: string }): string => (typeof l === 'string' ? l : l.text)
