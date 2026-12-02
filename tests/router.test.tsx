@@ -5,7 +5,7 @@ import type { On } from 'claude-code'
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
 import { delegationSection } from '../hooks/helpers'
-import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel } from '../hooks/gemini'
+import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel, withMcpAllow } from '../hooks/gemini'
 import { kindByRules } from '../hooks/kinds'
 import { NOT_EXHAUSTED, isCriticalByRules, isGoogleOut, isQuotaText, markGoogle, outUntil, readExhausted } from '../hooks/fallback'
 import { addRouteLesson, addToLedger, bestClaudeTier, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
@@ -2261,6 +2261,15 @@ describe('importance and running out', () => {
     expect(usage.text).toContain('100% ok')
   })
 
+  test('headless agy needs an allow rule per MCP server: added once, other settings kept, unreadable files left alone', () => {
+    expect(JSON.parse(withMcpAllow(null, 'context7') ?? '')).toEqual({ permissions: { allow: ['mcp(context7/*)'] } })
+    const kept = JSON.parse(withMcpAllow('{"theme":"dark","permissions":{"allow":["mcp(context7/*)"],"deny":["x"]}}', 'playwright') ?? '')
+    expect(kept).toEqual({ theme: 'dark', permissions: { allow: ['mcp(context7/*)', 'mcp(playwright/*)'], deny: ['x'] } })
+    expect(withMcpAllow('{"permissions":{"allow":["mcp(context7/*)"]}}', 'context7')).toBeNull()
+    expect(withMcpAllow('{"permissions":{"allow":["mcp(*)"]}}', 'context7')).toBeNull()
+    expect(withMcpAllow('{ not json', 'context7')).toBeNull()
+  })
+
   test('/router gemini connectors lists what agy has and adds the ones that need no account', async ($, on) => {
     const seen = engine(on, OPUS)
     await start($)
@@ -2274,6 +2283,7 @@ describe('importance and running out', () => {
     expect(seen.ran.some(argv => argv.join(' ') === '/home/test/.local/bin/agy mcp add context7 https://mcp.context7.com/mcp')).toBe(true)
     expect(added.text).toContain('Added context7 to agy')
     expect(added.text).toContain('MCP servers in agy: context7')
+    expect(added.text).toContain('allowed its tools in headless runs (`mcp(context7/*)`')
     const github = await $.command.run({ command: 'router', args: 'gemini connectors add github', ...BY_HAND })
     expect(github.text).toContain('add it yourself')
   })

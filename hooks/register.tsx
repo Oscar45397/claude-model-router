@@ -81,6 +81,7 @@ import {
   parseAgyRun,
   MCP_RECIPES,
   connectorsText,
+  withMcpAllow,
   parseAgyClaude,
   parseMcpList,
   parseModels,
@@ -2481,10 +2482,27 @@ async function addConnector($: EngineInterface, memory: Memory, name: string): P
   if (!g.path) return 'The Antigravity CLI is not set up: /router gemini check first.'
   const ran = await $.process.run([g.path, ...recipe.args], { timeoutMs: 60_000 })
   if (ran.exitCode !== 0) return `agy could not add ${recipe.name}: ${(ran.stderr || ran.stdout).trim().slice(-300)}`
+  const allowed = await allowAgyMcp($, recipe.name)
   const mcp = await agyMcpServers($, g.path)
   await setGemini($, s => ({ ...s, mcp }))
   await $.store.set(GEMINI_KEY, { path: g.path, models: g.models, claudeModels: g.claudeModels ?? [], mcp })
-  return `Added ${recipe.name} to agy. The Antigravity helper can use it from the next session (the lead is told in its instructions).\n\n${connectorsText({ ...g, mcp })}`
+  return `Added ${recipe.name} to agy${allowed}. The Antigravity helper can use it from the next session (the lead is told in its instructions).\n\n${connectorsText({ ...g, mcp })}`
+}
+
+/** Lets headless agy runs use one MCP server's tools; says what it did, for the reply. */
+async function allowAgyMcp($: EngineInterface, server: string): Promise<string> {
+  const home = await homeDir($)
+  if (!home) return ''
+  const path = `${home}/.gemini/antigravity-cli/settings.json`
+  try {
+    const text = (await $.fs.exists(path)) ? await $.fs.read(path) : null
+    const next = withMcpAllow(text, server)
+    if (next === null) return ''
+    await $.fs.write(path, next)
+    return `, and allowed its tools in headless runs (\`mcp(${server}/*)\` in ${path})`
+  } catch {
+    return `; allow its tools yourself with \`mcp(${server}/*)\` under permissions.allow in ${path}, or headless runs cannot use it`
+  }
 }
 
 async function geminiCommand($: EngineInterface, memory: Memory, sub: string): Promise<string> {

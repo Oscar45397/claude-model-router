@@ -28,7 +28,7 @@ The overall strength score used to keep fallbacks from being clearly weaker (`ST
 
 ## Connectors for agy
 
-agy has its own web search, shell and file tools, and drives Chrome through its browser subagent. The claude.ai connectors (Gmail, Drive, Calendar and the rest) are signed in through Anthropic and cannot be handed to agy. MCP servers worth adding to agy (`/router gemini connectors`):
+agy has its own web search, shell and file tools, and drives Chrome through its browser subagent. The claude.ai connectors (Gmail, Drive, Calendar and the rest) are signed in through Anthropic and cannot be handed to agy. MCP servers worth adding to agy (`/router gemini connectors`). In headless runs (`agy -p`), agy denies MCP tools unless `~/.gemini/antigravity-cli/settings.json` allows them with `permissions.allow: ["mcp(<name>/*)"]`; `connectors add` writes that rule:
 
 - **Context7** (Upstash): library docs. Adding it needs no account; a free key raises its rate limits. https://github.com/upstash/context7
 - **Playwright** (Microsoft): browser automation beyond Chrome. Needs no account. https://github.com/microsoft/playwright-mcp

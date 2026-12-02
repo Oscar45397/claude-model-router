@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Makes your session model the lead agent: typos and small todos go to a Haiku helper, routine tasks to a Sonnet helper, optionally the hardest part to a reviewed Opus or Fable expert. Sets helper effort per tier, learns which tasks need more, and suggests a stronger model only on evidence. /router shows what helpers saved across sessions, and /router-ask has Haiku explain why work moved up. An optional Gemini helper (Antigravity CLI, on by default) takes self-contained tasks on your Google AI plan instead of Claude usage. A stuck or unsure helper asks a stronger model for a decision and keeps its task, so fewer tasks move up. The Antigravity helper picks its model by the kind of task from a sourced strengths sheet (including Claude Opus and Sonnet served on the Google plan), learns per model, sends critical work to the strongest model, records usage across sessions with a nudge toward Gemini when it is barely used, and falls back to the other plan when either runs out, continuing cut-off runs from their partial changes.",
   "license": "MIT",
   "author": {

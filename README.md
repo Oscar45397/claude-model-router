@@ -242,7 +242,7 @@ With the [claude-overlay](https://github.com/Oscar45397/claude-overlay) desktop 
 | `/router gemini` | Gemini helper status: where `agy` is, which models, runs this session |
 | `/router gemini on` / `off` | Offer the Gemini helper or not (on by default) |
 | `/router gemini check` / `install` | Look for `agy` again, or run Google's installer |
-| `/router gemini connectors` | MCP servers agy has, and recommended ones (`/router gemini connectors add context7` or `playwright`; GitHub and Google Workspace need a token or OAuth client and show how) |
+| `/router gemini connectors` | MCP servers agy has, and recommended ones (`/router gemini connectors add context7` or `playwright`; GitHub and Google Workspace need a token or OAuth client and show how). Adding one also allows its tools in headless runs with `mcp(<name>/*)` in `~/.gemini/antigravity-cli/settings.json`, which `agy -p` otherwise denies |
 | `/router lessons` | List what it learned |
 | `/router forget` | Clear the lessons |
 | `/router reset` | Reset this session's stats |

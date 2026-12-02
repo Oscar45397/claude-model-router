@@ -337,3 +337,27 @@ export function geminiStatusText(state: GeminiState, isOn: boolean): string {
     .filter(Boolean)
     .join('\n')
 }
+
+/**
+ * agy denies MCP tools in headless runs (`agy -p`) unless settings allow them.
+ * The rule `mcp(<server>/*)` in ~/.gemini/antigravity-cli/settings.json allows
+ * one server's tools and nothing else. Returns the new file text, or null when
+ * the rule is already there or the file cannot be read as JSON (left alone).
+ */
+export function withMcpAllow(settingsText: string | null, server: string): string | null {
+  let o: Record<string, unknown> = {}
+  if (settingsText !== null && settingsText.trim() !== '') {
+    try {
+      const v: unknown = JSON.parse(settingsText)
+      if (typeof v !== 'object' || v === null || Array.isArray(v)) return null
+      o = v as Record<string, unknown>
+    } catch {
+      return null
+    }
+  }
+  const rule = `mcp(${server}/*)`
+  const perms = typeof o.permissions === 'object' && o.permissions !== null ? (o.permissions as Record<string, unknown>) : {}
+  const allow = Array.isArray(perms.allow) ? perms.allow.filter((x): x is string => typeof x === 'string') : []
+  if (allow.includes(rule) || allow.includes('mcp(*)')) return null
+  return `${JSON.stringify({ ...o, permissions: { ...perms, allow: [...allow, rule] } }, null, 2)}\n`
+}
