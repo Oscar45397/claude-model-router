@@ -5,6 +5,7 @@ import type { TaskKind } from './kinds'
 import {
   addRouteLesson,
   addToLedger,
+  bestClaudeTier,
   familyLabel,
   familyOf,
   isRouteLesson,
@@ -22,7 +23,7 @@ import {
   agyDetails,
   claudeHelperFor,
   continueNote,
-  googleOut,
+  isGoogleOut,
   isClaudeOut,
   isCriticalByRules,
   isQuotaText,
@@ -2123,22 +2124,13 @@ async function spawnGemini(
     earlier.isLearned = true
     await saveRouteLessons($, addRouteLesson(await loadRouteLessons($), earlier.task, earlier.kind, familyOf(earlier.model), 'the lead sent it again', now))
   }
-  const out = googleOut(await loadExhausted($), now)
-  const pick = pickAgyModel(tier, kind, [...g.models, ...(g.claudeModels ?? [])], {
-    lessons: await loadRouteLessons($),
-    task: e.prompt,
-    out,
-    critical,
-  })
-  // The Google quota is out for the models that fit: the next best model is a Claude helper, unless Claude is what ran out.
-  const isQuotaBound = pick === null ? out.length > 0 : pick.isWeaker && pick.outOfQuota.length > 0
-  if (isQuotaBound && !memory.rerouted.has(e.tool_use_id)) {
+  // The Google quota is one pool for every model agy serves: when it is out, the best fitting Claude helper takes the task.
+  if (isGoogleOut(await loadExhausted($), now) && !memory.rerouted.has(e.tool_use_id)) {
     memory.rerouted.add(e.tool_use_id)
     const parentTier = tierOf(e.parentModel) ?? tierOf(await $.session.model()) ?? 'opus'
-    const onClaude = lower(critical ? parentTier : tier, parentTier)
+    const onClaude = bestClaudeTier(tier, kind, critical, parentTier)
     const helper = claudeHelperFor(onClaude)
-    const why = `the Google plan's quota is out for ${(pick?.outOfQuota.length ? pick.outOfQuota : out).map(familyLabel).join(', ')}`
-    $.ui.log(`↪ "${clip(e.description, 50)}" runs on Claude ${LABEL[onClaude]} instead: ${why}`)
+    $.ui.log(`↪ "${clip(e.description, 50)}" runs on Claude ${LABEL[onClaude]} instead: the Google plan's quota is out (${kind}${critical ? ', critical' : ''})`)
     await noteLast($, e.description, onClaude, 'sent', `Google quota out: ${LABEL[onClaude]} instead`)
     return {
       reroute: {
@@ -2148,6 +2140,7 @@ async function spawnGemini(
       },
     }
   }
+  const pick = pickAgyModel(tier, kind, [...g.models, ...(g.claudeModels ?? [])], { lessons: await loadRouteLessons($), task: e.prompt, critical })
   if (!pick) return refuse('No Gemini model is available on this account. Use a Claude helper.')
   const model = pick.model
 
@@ -2211,7 +2204,7 @@ async function noteGeminiRun(
   if (a && run?.status !== 'SUCCESS' && isQuotaText(said)) {
     const now = await $.clock.now()
     a.quotaCut = true
-    await saveExhausted($, markGoogle(await loadExhausted($), familyOf(a.model), outUntil(said, now)))
+    await saveExhausted($, markGoogle(await loadExhausted($), outUntil(said, now)))
     memory.interrupted.set(keyOf(a.task), {
       task: a.task,
       plan: 'google',
@@ -2220,7 +2213,7 @@ async function noteGeminiRun(
       conversationId: details.conversationId,
       at: now,
     })
-    $.ui.log(`⏸ The Google plan's quota for ${familyLabel(familyOf(a.model))} ran out mid-run; its changes stay in the working tree and the next model continues them`)
+    $.ui.log(`⏸ The Google plan's quota ran out mid-run (${labelOf(a.model)}); its changes stay in the working tree and the best fitting Claude helper continues them`)
   }
   tracked.run = run ?? tracked.run
   const r = tracked.record

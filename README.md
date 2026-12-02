@@ -80,7 +80,7 @@ Per the evidence: hard UI work, refactors, debugging and docs go to Claude Opus 
 
 **When a plan runs out.** The router keeps track of what ran out and until when, from the error's own wording ("resets in 2h"), or an hour when it does not say, in a record shared by all sessions:
 
-- *Google quota, before a run*: a model family that is out is skipped for one about as strong (Hydrogen out: Neon takes it). When nothing as strong is left, the task runs as a Claude helper on the same level instead.
+- *Google quota, before a run*: the quota is one pool shared by every model Antigravity serves (Gemini, and Claude through Antigravity), so the whole plan counts as out. The task goes to the best fitting Claude helper instead: the Claude model in the strengths sheet's row for that kind of work, else the same level by difficulty, and for critical work the strongest the lead allows.
 - *Google quota, mid-run*: agy's changes stay in the working tree and its result is kept next to its brief (`~/.claude/model-router/gemini/brief-*.result.json`). The helper hands back; sending the same task again starts the next model with a note to continue from those changes, with Gemini's own progress report. No lesson is learned against the model.
 - *Claude usage limit*: a limit on a helper's tier (some plans limit Opus and Sonnet separately) marks that tier out. The cut-off run teaches no lesson; sent again, it goes to the Antigravity helper with the same note to continue, and further work for that tier goes there until the reset.
 - *Claude running out while Gemini works*: Gemini's run is not affected. If its Haiku checker is cut off after Gemini finished, the run counts as Gemini's success, the changes stay, and a toast says where agy's result is.

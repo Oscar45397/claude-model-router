@@ -148,10 +148,8 @@ export function noteRouteSuccess(lessons: readonly RouteLesson[], task: string, 
 export type AgyPick = {
   model: string
   why: string
-  /** Families passed over: a lesson said they failed at a similar task, or their quota is out. */
+  /** Families passed over because a lesson said they failed at a similar task. */
   avoided: string[]
-  /** Of those, the ones passed over because their Google quota is out. */
-  outOfQuota: string[]
   /** Nothing about as strong was left, so this is weaker than the model it stands in for. */
   isWeaker: boolean
 }
@@ -159,8 +157,6 @@ export type AgyPick = {
 export type PickOptions = {
   lessons?: readonly RouteLesson[]
   task?: string
-  /** Google model families whose quota is out right now. */
-  out?: readonly string[]
   /** Critical work: the strongest model for its kind, at least the hard-work level. */
   critical?: boolean
 }
@@ -179,42 +175,33 @@ export function pickAgyModel(
   tier: RouterTier,
   kind: TaskKind | null,
   available: readonly string[],
-  { lessons = [], task = '', out = [], critical = false }: PickOptions = {},
+  { lessons = [], task = '', critical = false }: PickOptions = {},
 ): AgyPick | null {
   const level = critical && TIER_ORDER.indexOf(tier) < TIER_ORDER.indexOf('opus') ? 'opus' : tier
   const have = new Set(available)
   const failed = kind ? new Set(matchRouteLessons(lessons, kind, task).map(l => l.family)) : new Set<string>()
-  const isOut = new Set(out)
   const byKind = kind ? (KIND_PICKS[kind]?.[level] ?? []) : []
   const order = [...byKind, ...DEFAULT_PICKS[level], ...stronger(level)]
   const avoided: string[] = []
-  const outOfQuota: string[] = []
   // A model passed over gives way to one about as strong, never a clearly weaker one.
   let floor = 0
-  const note = (): string =>
-    [
-      failed.size > 0 && avoided.some(f => failed.has(f)) ? `${avoided.filter(f => failed.has(f)).map(familyLabel).join(', ')} failed at a similar task` : '',
-      outOfQuota.length > 0 ? `${outOfQuota.map(familyLabel).join(', ')} out of quota` : '',
-    ]
-      .filter(Boolean)
-      .join('; ')
+  const note = (): string => (avoided.length > 0 ? `${avoided.map(familyLabel).join(', ')} failed at a similar task` : '')
   const reason = (why: string): string => [critical ? 'critical' : '', why, note()].filter(Boolean).join('; ')
   for (const id of order) {
     if (!have.has(id)) continue
     const family = familyOf(id)
-    if (failed.has(family) || isOut.has(family)) {
+    if (failed.has(family)) {
       if (!avoided.includes(family)) avoided.push(family)
-      if (isOut.has(family) && !outOfQuota.includes(family)) outOfQuota.push(family)
       floor = Math.max(floor, strengthOf(id) - STRENGTH_SLACK)
       continue
     }
     if (strengthOf(id) < floor) continue
     const why = byKind.includes(id) && kind ? `strongest for ${KIND_LABEL[kind]}` : 'by how hard it is'
-    return { model: id, why: reason(why), avoided, outOfQuota, isWeaker: false }
+    return { model: id, why: reason(why), avoided, isWeaker: false }
   }
   // Nothing as strong is left: the strongest model nothing ruled out.
   const left = available
-    .filter(id => (id.startsWith('gemini-4-') || id.startsWith('claude-')) && !failed.has(familyOf(id)) && !isOut.has(familyOf(id)))
+    .filter(id => (id.startsWith('gemini-4-') || id.startsWith('claude-')) && !failed.has(familyOf(id)))
     .sort((a, b) => strengthOf(b) - strengthOf(a) || levelRank(b) - levelRank(a))
   const best = avoided.length > 0 ? left[0] : (available.find(id => id.startsWith('gemini-4-hydrogen')) ?? left[0])
   if (!best) return null
@@ -222,9 +209,24 @@ export function pickAgyModel(
     model: best,
     why: reason(avoided.length > 0 ? 'the strongest left' : 'the only model available'),
     avoided,
-    outOfQuota,
     isWeaker: avoided.length > 0,
   }
+}
+
+/**
+ * The Claude tier that best fits a brief when the Google plan is out: the
+ * first Claude model in its kind's row at its level, else the tier its
+ * difficulty names. Critical work gets the strongest the lead allows. Never
+ * above the lead's own model.
+ */
+export function bestClaudeTier(tier: RouterTier, kind: TaskKind | null, critical: boolean, lead: RouterTier): RouterTier {
+  const cap = (t: RouterTier): RouterTier => (TIER_ORDER.indexOf(t) <= TIER_ORDER.indexOf(lead) ? t : lead)
+  if (critical) return lead
+  const level = tier === 'fable' ? 'opus' : tier
+  const row = kind ? (KIND_PICKS[kind]?.[tier] ?? []) : []
+  const claude = row.find(id => id.startsWith('claude-'))
+  if (claude) return cap(claude.startsWith('claude-opus') ? 'opus' : claude.startsWith('claude-sonnet') ? 'sonnet' : level)
+  return cap(level)
 }
 
 /**

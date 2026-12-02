@@ -1,18 +1,18 @@
 import type { RouterTier } from '../types'
 
 /**
- * When a plan runs out. The Google plan's quota (per model family, since
- * Antigravity limits models separately) and Claude's usage limits (per tier:
- * some plans limit Opus and Sonnet apart). A family or tier that ran out is
- * skipped until its reset, so work goes to the next best model on the plan
- * that still has room, and a run cut off mid-way is continued from its
- * partial changes, which stay in the working tree.
+ * When a plan runs out. The Google plan's quota is one pool shared by every
+ * model Antigravity serves (Gemini, and Claude through Antigravity), so when
+ * it runs out the whole plan is out and work goes to the best fitting Claude
+ * helper. Claude's usage limits are per tier, since some plans limit Opus and
+ * Sonnet apart. A run cut off mid-way is continued from its partial changes,
+ * which stay in the working tree.
  */
 
-/** Until when each Google model family and each Claude tier is out, in ms since the epoch. */
-export type Exhausted = { google: Record<string, number>; claude: Partial<Record<RouterTier, number>> }
+/** Until when the Google plan and each Claude tier is out, in ms since the epoch (0: not out). */
+export type Exhausted = { google: number; claude: Partial<Record<RouterTier, number>> }
 
-export const NOT_EXHAUSTED: Exhausted = { google: {}, claude: {} }
+export const NOT_EXHAUSTED: Exhausted = { google: 0, claude: {} }
 
 /** How long a limit is assumed to last when the error does not say. */
 export const DEFAULT_OUT_MS = 60 * 60 * 1000
@@ -24,7 +24,9 @@ export function readExhausted(v: unknown): Exhausted {
     typeof x === 'object' && x !== null
       ? Object.fromEntries(Object.entries(x as Record<string, unknown>).filter((e): e is [string, number] => typeof e[1] === 'number'))
       : {}
-  return { google: nums(o.google), claude: nums(o.claude) as Exhausted['claude'] }
+  // Before 0.10.1 the Google quota was kept per model family: the latest of them stands for the plan.
+  const google = typeof o.google === 'number' ? o.google : Math.max(0, ...Object.values(nums(o.google)))
+  return { google, claude: nums(o.claude) as Exhausted['claude'] }
 }
 
 /** Text that says a plan's quota or usage limit ran out (not an ordinary failure). */
@@ -43,14 +45,11 @@ export function outUntil(text: string, now: number): number {
   return now + Math.min(Math.max(ms, 60_000), 24 * 3_600_000)
 }
 
-export const isGoogleOut = (ex: Exhausted, family: string, now: number): boolean => (ex.google[family] ?? 0) > now
+export const isGoogleOut = (ex: Exhausted, now: number): boolean => ex.google > now
 export const isClaudeOut = (ex: Exhausted, tier: RouterTier, now: number): boolean => (ex.claude[tier] ?? 0) > now
 
-/** Google model families out right now. */
-export const googleOut = (ex: Exhausted, now: number): string[] => Object.keys(ex.google).filter(f => isGoogleOut(ex, f, now))
-
-export function markGoogle(ex: Exhausted, family: string, until: number): Exhausted {
-  return { ...ex, google: { ...ex.google, [family]: Math.max(ex.google[family] ?? 0, until) } }
+export function markGoogle(ex: Exhausted, until: number): Exhausted {
+  return { ...ex, google: Math.max(ex.google, until) }
 }
 
 export function markClaude(ex: Exhausted, tier: RouterTier, until: number): Exhausted {
@@ -60,7 +59,7 @@ export function markClaude(ex: Exhausted, tier: RouterTier, until: number): Exha
 /** Drops limits that have reset. */
 export function pruneExhausted(ex: Exhausted, now: number): Exhausted {
   return {
-    google: Object.fromEntries(Object.entries(ex.google).filter(([, t]) => t > now)),
+    google: ex.google > now ? ex.google : 0,
     claude: Object.fromEntries(Object.entries(ex.claude).filter(([, t]) => (t ?? 0) > now)),
   }
 }
@@ -90,7 +89,7 @@ export function continueNote(i: Interrupted): string {
   return `${lines.join('\n')}\n\n---\n\n`
 }
 
-/** The helper type that does a task of `tier` on Claude when the Google plan is out. */
+/** The helper type that does a task on Claude `tier` when the Google plan is out. */
 export const claudeHelperFor = (tier: RouterTier): 'quick-fix' | 'worker' => (tier === 'haiku' ? 'quick-fix' : 'worker')
 
 /** What the agy result JSON says beyond its status: its reply and conversation. */

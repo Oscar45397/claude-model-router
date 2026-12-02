@@ -7,8 +7,8 @@ import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } f
 import { delegationSection } from '../hooks/helpers'
 import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel } from '../hooks/gemini'
 import { kindByRules } from '../hooks/kinds'
-import { isCriticalByRules, isQuotaText, outUntil } from '../hooks/fallback'
-import { addRouteLesson, addToLedger, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
+import { NOT_EXHAUSTED, isCriticalByRules, isGoogleOut, isQuotaText, markGoogle, outUntil, readExhausted } from '../hooks/fallback'
+import { addRouteLesson, addToLedger, bestClaudeTier, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
 import { addRun, buildUsageCard, dayOf, finalActivity, finalStatus, readUsage } from '../hooks/gemini-overlay'
 import {
   addLesson,
@@ -2025,14 +2025,22 @@ describe('routing by strength', () => {
     expect(pickAgyModel('sonnet', 'ui', ALL.filter(m => m !== 'gemini-4-neon-medium'), { lessons: h, task })?.model).toBe('claude-sonnet-5-5-high')
   })
 
-  test('a family out of Google quota is skipped for one as strong; with nothing as strong left the pick says so', () => {
-    const neonOut = pickAgyModel('opus', 'long', ALL, { out: ['gemini-4-neon'] })
-    expect(neonOut?.model).toBe('gemini-4-carbon-high')
-    expect(neonOut?.outOfQuota).toEqual(['gemini-4-neon'])
-    expect(neonOut?.isWeaker).toBe(false)
-    const allOut = pickAgyModel('opus', 'long', ALL, { out: ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'] })
-    expect(allOut?.isWeaker).toBe(true)
-    expect(allOut?.outOfQuota).toEqual(['gemini-4-neon', 'gemini-4-carbon'])
+  test('with the Google plan out, the best fitting Claude helper: the Claude model in the kind\'s row, else by difficulty', () => {
+    expect(bestClaudeTier('opus', 'ui', false, 'opus')).toBe('opus')
+    expect(bestClaudeTier('sonnet', 'ui', false, 'opus')).toBe('sonnet')
+    expect(bestClaudeTier('sonnet', 'refactor', false, 'opus')).toBe('sonnet')
+    expect(bestClaudeTier('opus', 'long', false, 'opus')).toBe('opus')
+    expect(bestClaudeTier('haiku', 'mechanical', false, 'opus')).toBe('haiku')
+    expect(bestClaudeTier('sonnet', 'feature', false, 'opus')).toBe('sonnet')
+    // Critical work: the strongest the lead allows. Never above the lead.
+    expect(bestClaudeTier('sonnet', 'feature', true, 'opus')).toBe('opus')
+    expect(bestClaudeTier('fable', 'debug', false, 'opus')).toBe('opus')
+    expect(bestClaudeTier('opus', 'ui', false, 'sonnet')).toBe('sonnet')
+    // The quota is one pool: one record for the whole plan, and older per-model records read as one.
+    const ex = markGoogle(NOT_EXHAUSTED, 5 * 3_600_000)
+    expect(isGoogleOut(ex, 3_600_000)).toBe(true)
+    expect(isGoogleOut(ex, 6 * 3_600_000)).toBe(false)
+    expect(readExhausted({ google: { 'gemini-4-neon': 7, 'gemini-4-hydrogen': 9 }, claude: {} }).google).toBe(9)
     expect(isQuotaText('Error: RESOURCE_EXHAUSTED: quota exceeded for gemini-4-neon')).toBe(true)
     expect(isQuotaText("You've hit your usage limit · resets in 2h")).toBe(true)
     expect(isQuotaText('Added a rate limiter middleware to the API')).toBe(false)
@@ -2176,7 +2184,7 @@ describe('importance and running out', () => {
     await agyRan($, first)
     expect(Object.keys(seen.files).some(path => path.endsWith('.result.json'))).toBe(true)
     await endTurn($, first, "HANDOFF: the Google plan's quota ran out mid-run; Gemini's partial changes are kept in the working tree.")
-    expect(seen.logs.some(l => l.includes("quota for Gemini 4 Neon ran out mid-run"))).toBe(true)
+    expect(seen.logs.some(l => l.includes("The Google plan's quota ran out mid-run (Gemini 4 Neon (high))"))).toBe(true)
 
     await spawnAs($, OPUS, GEMINI, task)
     const next = lastSpawn(seen)
@@ -2185,20 +2193,30 @@ describe('importance and running out', () => {
     expect(next?.prompt.startsWith('Continue this task: Gemini')).toBe(true)
     expect(next?.prompt).toContain('Renamed 4 of 9 loaders so far')
     expect(next?.prompt).toContain(task)
-    expect(seen.logs.some(l => l.includes("runs on Claude Opus instead: the Google plan's quota is out for Gemini 4 Neon"))).toBe(true)
+    expect(seen.logs.some(l => l.includes("runs on Claude Opus instead: the Google plan's quota is out (long)"))).toBe(true)
     const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
     expect(usage.text).not.toContain('failed at')
   })
 
-  test('a Google family out of quota before a run starts: the next model as strong takes it, then Claude', async ($, on) => {
-    const seen = engine(on, OPUS, 'sonnet | feature | normal | add a flag', {
-      exhausted: { google: { 'gemini-4-hydrogen': 10 * HOUR }, claude: {} },
-    })
+  test('the Google plan out before a run: the best fitting Claude helper takes it, never another Gemini model', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | ui | normal | settings screen', { exhausted: { google: 10 * HOUR, claude: {} } })
     await start($)
     await checked($)
-    // Hydrogen is out: Neon (as strong or stronger) takes the routine task.
+    await spawnAs($, OPUS, GEMINI, 'Restyle the settings screen cards')
+    expect(lastSpawn(seen)?.subagentType).toBe(WORKER)
+    expect(lastSpawn(seen)?.model).toBe('sonnet')
+    seen.reply = 'opus | long | normal | whole repo audit'
+    await spawnAs($, OPUS, GEMINI, 'Read the whole repo and list every config parser')
+    expect(lastSpawn(seen)?.model).toBe('opus')
+    seen.reply = 'haiku | mechanical | normal | typo'
+    await spawnAs($, OPUS, GEMINI, 'Fix the typo in README')
+    expect(lastSpawn(seen)?.subagentType).toBe(QUICK)
+    expect(seen.logs.some(l => l.includes("runs on Claude Sonnet instead: the Google plan's quota is out (ui)"))).toBe(true)
+    // After the reset, Gemini again.
+    await clock.advance(11 * HOUR)
+    seen.reply = 'sonnet | feature | normal | add a flag'
     await spawnAs($, OPUS, GEMINI, 'Add a --verbose flag to cli.ts')
-    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-hydrogen-high')
   })
 
   test("Claude's usage limit: the helper's run is continued on the Google plan, and that tier's later work goes there too", async ($, on) => {
