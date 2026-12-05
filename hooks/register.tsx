@@ -73,6 +73,7 @@ import {
   INSTALL_COMMAND,
   NO_GEMINI,
   agyCommand,
+  agyRunSettings,
   canStream,
   geminiLine,
   geminiStatusText,
@@ -2607,7 +2608,11 @@ async function spawnGemini(
   const python = agentsFile ? await geminiPython($, memory) : null
   const stream = agentsFile && python ? { python, script: `${$.plugin.root}/scripts/agy_stream.py`, agentsFile } : null
 
-  const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath, stream), model, e.prompt) })
+  // Headless agy denies whatever it would ask about: this run's settings let it edit the project and run commands.
+  const settingsPath = `${dir}/settings-${runKey}.json`
+  await $.fs.write(settingsPath, agyRunSettings(await agyUserSettings($), await $.session.cwd()))
+
+  const result = await next({ ...e, model: 'haiku', prompt: wrapBrief(agyCommand(g.path, model, briefPath, stream, settingsPath), model, e.prompt) })
   if (result.deny !== undefined || result.agentId === undefined) return result
   memory.geminiRuns.set(result.agentId, tier)
   memory.agyRuns.set(result.agentId, { task: e.prompt, kind, model, endedAt: null, isOk: null, isLearned: false, quotaCut: false })
@@ -2938,6 +2943,18 @@ async function addConnector($: EngineInterface, memory: Memory, name: string): P
   await setGemini($, s => ({ ...s, mcp }))
   await $.store.set(GEMINI_KEY, { path: g.path, models: g.models, claudeModels: g.claudeModels ?? [], mcp })
   return `Added ${recipe.name} to agy${allowed}. The Antigravity helper can use it from the next session (the lead is told in its instructions).\n\n${connectorsText({ ...g, mcp })}`
+}
+
+/** The person's own agy settings file, or null when there is none or it cannot be read. */
+async function agyUserSettings($: EngineInterface): Promise<string | null> {
+  const home = await homeDir($)
+  if (!home) return null
+  const path = `${home}/.gemini/antigravity-cli/settings.json`
+  try {
+    return (await $.fs.exists(path)) ? await $.fs.read(path) : null
+  } catch {
+    return null
+  }
 }
 
 /** Lets headless agy runs use one MCP server's tools; says what it did, for the reply. */

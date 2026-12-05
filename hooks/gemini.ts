@@ -164,8 +164,9 @@ export type AgyStream = { python: string; script: string; agentsFile: string }
  * The one command the Gemini helper runs: the brief is read from a file, so it is never retyped.
  * With `stream`, agy streams its events through the filter; the output is the same result JSON.
  */
-export function agyCommand(agyPath: string, model: string, briefPath: string, stream: AgyStream | null = null): string {
-  const run = `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model}`
+export function agyCommand(agyPath: string, model: string, briefPath: string, stream: AgyStream | null = null, settingsPath: string | null = null): string {
+  const settings = settingsPath ? ` --settings ${shellQuote(settingsPath)}` : ''
+  const run = `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model}${settings}`
   if (!stream) return `${run} --output-format json --print-timeout 9m`
   return `${run} --output-format stream-json --print-timeout 9m | ${shellQuote(stream.python)} ${shellQuote(stream.script)} ${shellQuote(stream.agentsFile)}`
 }
@@ -360,4 +361,40 @@ export function withMcpAllow(settingsText: string | null, server: string): strin
   const allow = Array.isArray(perms.allow) ? perms.allow.filter((x): x is string => typeof x === 'string') : []
   if (allow.includes(rule) || allow.includes('mcp(*)')) return null
   return `${JSON.stringify({ ...o, permissions: { ...perms, allow: [...allow, rule] } }, null, 2)}\n`
+}
+
+/** What a Gemini run may never do without the person, whatever else it is allowed. */
+export const AGY_RUN_DENY = ['command(git push)', 'command(sudo)'] as const
+
+/**
+ * The settings one headless run gets (`agy -p --settings <file>`). In print
+ * mode every action agy would "ask" about is silently denied, and where its
+ * terminal sandbox is missing (Windows, most of all) the preset falls back to
+ * Request Review: every command and edit asks, so Gemini could change nothing.
+ * Explicit allow rules win over the preset: writes inside the project and
+ * commands are allowed for this run only, `git push` and `sudo` stay denied.
+ * `--settings` replaces the saved permissions instead of adding to them, so the
+ * person's own rules (MCP allows, denies, asks) are carried over; their ask and
+ * deny rules still beat these allows. Returns the file text.
+ */
+export function agyRunSettings(settingsText: string | null, workspace: string): string {
+  let o: Record<string, unknown> = {}
+  if (settingsText !== null && settingsText.trim() !== '') {
+    try {
+      const v: unknown = JSON.parse(settingsText)
+      if (typeof v === 'object' && v !== null && !Array.isArray(v)) o = v as Record<string, unknown>
+    } catch {
+      o = {}
+    }
+  }
+  const perms = typeof o.permissions === 'object' && o.permissions !== null ? (o.permissions as Record<string, unknown>) : {}
+  const list = (k: string): string[] => (Array.isArray(perms[k]) ? (perms[k] as unknown[]).filter((x): x is string => typeof x === 'string') : [])
+  const add = (have: string[], more: readonly string[]): string[] => [...have, ...more.filter(r => !have.includes(r))]
+  const permissions = {
+    ...perms,
+    allow: add(list('allow'), [`write_file(${workspace})`, 'command(*)']),
+    deny: add(list('deny'), AGY_RUN_DENY),
+    ask: list('ask'),
+  }
+  return `${JSON.stringify({ ...o, permissions }, null, 2)}\n`
 }

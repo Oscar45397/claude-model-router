@@ -8,7 +8,7 @@ import { NEEDS_MODEL, briefingText, leadNoteText, loweredText, reminderText } fr
 import type { NoteInput } from '../hooks/helpers'
 import { breakEvenSteps, handOffUsd, leadStepUsd, leadWouldPayUsd, rewriteUsd } from '../hooks/economics'
 import { KEEP_MIN_TOKENS, KEEP_SURE_MAX, isCacheHit, keepFor, marginMs } from '../hooks/keeper'
-import { agyCommand, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel, withMcpAllow } from '../hooks/gemini'
+import { agyCommand, agyRunSettings, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel, withMcpAllow } from '../hooks/gemini'
 import { kindByRules } from '../hooks/kinds'
 import { NOT_EXHAUSTED, isCriticalByRules, isGoogleOut, isQuotaText, markGoogle, outUntil, readExhausted } from '../hooks/fallback'
 import { addRouteLesson, addToLedger, bestClaudeTier, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
@@ -2038,6 +2038,28 @@ describe('Gemini runs in the claude-overlay', () => {
     $.tool.call({ tool: 'Bash', command: `agy -p "$(cat '${briefOf(seen, task)}')" --model x`, agentId } as Parameters<Engine['tool']['call']>[0])
   const endTurn = ($: Engine, agentId: string, answer: string, reason: 'answer' | 'aborted' | 'error' = 'answer') =>
     $.turn.complete({ turnId: `g-${agentId}`, agentId, answer, durationMs: 500, isAborted: reason === 'aborted', reason })
+
+  test('a run with settings passes them to agy', () => {
+    expect(agyCommand('/a/agy', 'gemini-4-hydrogen-high', '/b/brief.md', null, "/b/it's.json")).toBe(`'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-hydrogen-high --settings '/b/it'\\''s.json' --output-format json --print-timeout 9m`)
+  })
+
+  test('run settings let Gemini write in the project and keep the person\'s rules', () => {
+    const mine = JSON.stringify({ theme: 'dark', permissions: { allow: ['mcp(context7/*)'], deny: ['command(rm)'], ask: ['command(npm publish)'] } })
+    const o = JSON.parse(agyRunSettings(mine, '/w/proj'))
+    expect(o.theme).toBe('dark')
+    expect(o.permissions.allow).toEqual(['mcp(context7/*)', 'write_file(/w/proj)', 'command(*)'])
+    expect(o.permissions.deny).toEqual(['command(rm)', 'command(git push)', 'command(sudo)'])
+    expect(o.permissions.ask).toEqual(['command(npm publish)'])
+    // No file, or one that is not JSON: the run still gets its grants.
+    for (const text of [null, '', 'not json', '[1]']) {
+      const p = JSON.parse(agyRunSettings(text, 'C:\\Users\\o\\proj')).permissions
+      expect(p.allow).toEqual(['write_file(C:\\Users\\o\\proj)', 'command(*)'])
+      expect(p.deny).toEqual(['command(git push)', 'command(sudo)'])
+    }
+    // Already there: not added twice.
+    const again = JSON.parse(agyRunSettings(agyRunSettings(null, '/w'), '/w')).permissions
+    expect(again.allow).toEqual(['write_file(/w)', 'command(*)'])
+  })
 
   test('the agy command streams through the filter only with a python3 and not on Windows', () => {
     expect(agyCommand('/a/agy', 'gemini-4-neon-high', '/b/brief.md')).toBe(`'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format json --print-timeout 9m`)
