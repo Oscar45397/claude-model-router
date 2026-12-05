@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "description": "Lowers what a long session costs. Keeps the lead's prompt cache from lapsing while it waits on a helper or on you, so the conversation is read instead of written again. Briefs the lead on handing work to Haiku and Sonnet helpers only once its conversation is long enough for that to pay, in a note beside the conversation: the system prompt and the prompt cache are never touched. Starts subagents on the cheapest model that fits, also when the lead named a dearer one, and moves a stuck one up. Reports savings net of everything it spent, negative when it cost more. Also: a reviewed Opus or Fable expert, helper effort per tier, lessons that persist, a stronger model suggested only on evidence, an advisor a stuck helper can ask, /router and /router-ask across sessions, and an optional Gemini helper (Antigravity CLI) that runs self-contained tasks on your Google AI plan, picks its model by the kind of task from a sourced strengths sheet, and falls back to the other plan when either runs out.",
   "license": "MIT",
   "author": {
