@@ -751,7 +751,7 @@ async function sessionsDir($: EngineInterface, memory: Memory): Promise<string |
   if (memory.dir === undefined) {
     try {
       const own = await $.env.get('CLAUDE_CONFIG_DIR')
-      const home = await $.env.get('HOME')
+      const home = await homeDir($)
       const config = own || (home ? `${home}/.claude` : '')
       memory.dir = config ? `${config}/model-router/sessions` : null
     } catch {

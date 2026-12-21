@@ -82,7 +82,8 @@ function parse(raw: string | null): Record<string, unknown> {
 /** What the router's session files say the other sessions did in the last day. */
 async function othersOf($: EngineInterface, ownId: string): Promise<OtherSessions | null> {
   try {
-    const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || ((await $.env.get('HOME')) ? `${await $.env.get('HOME')}/.claude` : '')
+    const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+    const config = (await $.env.get('CLAUDE_CONFIG_DIR')) || (home ? `${home}/.claude` : '')
     const dir = config ? `${config}/model-router/sessions` : ''
     if (!dir || !(await $.fs.exists(dir))) return null
     const now = await $.clock.now()

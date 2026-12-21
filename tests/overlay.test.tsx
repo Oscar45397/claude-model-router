@@ -157,7 +157,7 @@ describe('overlay choices for the router settings', () => {
 
 type Seen = { writes: string[]; files: Record<string, string>; agents: number; clock: ReturnType<typeof mock.clock> }
 
-function engine(on: On, files: Record<string, string> = {}): Seen {
+function engine(on: On, files: Record<string, string> = {}, env: Record<string, string> = { HOME }): Seen {
   const seen: Seen = { writes: [], files: { ...files }, agents: 0, clock: undefined as never }
   mock.store(on, {})
   seen.clock = mock.clock(on)
@@ -176,7 +176,7 @@ function engine(on: On, files: Record<string, string> = {}): Seen {
   on('ui.log', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? HOME : undefined }))
+  on('env.get', (_, e) => ({ value: env[e.name] }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.cwd', () => ({ value: `${HOME}/projects/demo` }))
   on('agent.list', () => ({ value: [] as never }))
@@ -280,6 +280,15 @@ describe('the hooks', () => {
     const seen = engine(on, { [STATE]: '{}', [`${HOME}/.claude/model-router/sessions/session-0.json`]: JSON.stringify(other) })
     await start($)
     expect(card(seen).lines.map(textOf)).toContain('Other sessions, 24h: 4 helpers · saved $0.500')
+  })
+
+  test('on Windows, with only USERPROFILE set, session totals are read and written', async ($, on) => {
+    const other = { v: 1, id: 'session-0', folder: 'web', title: '', lead: 'opus', startedAt: 1, updatedAt: 1, endedAt: 2, running: 0, stats: stats({ sent: 4, savedUsd: 0.5 }), moves: [] }
+    const seen = engine(on, { [STATE]: '{}', [`${HOME}/.claude/model-router/sessions/session-0.json`]: JSON.stringify(other) }, { USERPROFILE: HOME })
+    await start($)
+    expect(card(seen).lines.map(textOf)).toContain('Other sessions, 24h: 4 helpers · saved $0.500')
+    await helper($, QUICK, 'claude-haiku-5-5', 'Fix the typo in README.md')
+    expect(seen.writes).toContain(`${HOME}/.claude/model-router/sessions/session-1.json`)
   })
 
   test('a broken session file or settings file does not stop the card', async ($, on) => {
