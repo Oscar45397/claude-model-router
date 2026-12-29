@@ -21,6 +21,26 @@ Where no benchmark separates the models, the sheet has no row for that kind of w
 
 The overall strength score used to keep fallbacks from being clearly weaker (`STRENGTH` in `hooks/routes.ts`) is the AA Intelligence Index: Neon 62, Carbon 60, Opus 59, Sonnet 55, Hydrogen 54 (see [gemini-models.md](gemini-models.md)).
 
+## Claude Sonnet 5.6 or Opus 5.6
+
+Gathered 2026-12-29. This is the evidence behind the `sonnet` and `opus` tier descriptions in `CLASSIFIER_SYSTEM` (`hooks/classify.ts`), which choose between the two for Claude helpers. All figures are vendor-reported [A].
+
+Opus scores higher on every benchmark where Anthropic gives both, at twice the price per token, so Sonnet gets the work where the gap matters least: a clear goal with a way to check it.
+
+| Benchmark | Opus 5.6 | Sonnet 5.6 |
+|---|---|---|
+| FrontierCode 2.0, xhigh (medium) | 57.6% (56) | 52.1% (47) |
+| Terminal-Bench 4.1 | 73.0% | 67.9% |
+| AA Intelligence Index, max (medium) | 65 (59) | 59 (49) |
+| HealthBench Professional | 76.7% | 76.1% |
+| AutomationBench (business workflows) | 63.0% | 50.0% |
+| BenchCAD (visual reasoning) | 91.4% | 82.0% |
+| RoboDojo Sim (robotics) | 82.2% | 59.6% |
+
+Anthropic's model guide gives Opus multihour autonomous agents, large refactors, vision-heavy work and computer use, and Sonnet bug fixes, targeted code generation, data analysis, content, visual understanding and tool use [C]. The `KIND_PICKS` rows above name the 5.5 models because Antigravity serves no 5.6.
+
+[A] https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6 · [C] https://platform.claude.com/docs/en/about-claude/models/choosing-a-model
+
 ## Caveats
 
 - **Harness matters.** On the AA Coding Agent Index, Neon in Antigravity scores 59 and Opus in Claude Code 58. Opus served through Antigravity may score differently from Opus in Claude Code [AAN].

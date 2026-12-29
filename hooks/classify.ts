@@ -61,10 +61,11 @@ export const CLASSIFIER_SYSTEM = `You pick the cheapest model tier that will do 
 
 Tiers:
 haiku: trivial, mechanical, fully specified. Fix a typo, rename one thing, change a string, color or number, add or remove an import, a one-line edit, look up one fact, run one obvious command.
-sonnet: routine work with some judgment. A small feature or function, tests for existing code, a bug with a clear cause, a focused search or summary, edits across a few files.
-opus: hard work. Debugging an unclear failure, multi-file refactors, design or architecture, performance, security, concurrency, broad research, anything ambiguous or high-stakes.
+sonnet: well-scoped work, where the goal is clear and there is a way to check the result, even when it takes judgment or many steps. A small feature or function, tests for existing code, a bug with a clear cause, a focused search or summary, data analysis, writing content or docs, reading a screenshot or image, running tools through a known procedure, repetitive checking of many items, edits across a few files.
+opus: hard or open-ended work, where the way there has to be worked out. Debugging an unclear failure, large or multi-file refactors, design or architecture, performance, security, concurrency, broad research, long autonomous runs, designing a new interface or visual, work that hangs on fine detail in charts, diagrams, drawings or 3D, operating a desktop or browser app through its screen, multi-step business workflows across systems, anything ambiguous or high-stakes.
 fable: the hardest long-horizon work.
 
+A long brief that spells everything out can still be sonnet; a short one that leaves the approach open can be opus.
 When unsure between two tiers, pick the higher one.
 Past lessons, when given, are similar tasks a cheaper model failed at before: for the same kind of task, pick at least the tier a lesson names.
 
