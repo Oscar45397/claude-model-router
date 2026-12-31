@@ -11,6 +11,7 @@ import {
   isRouteLesson,
   nudgeText,
   noteRouteSuccess,
+  isFairLesson,
   pickAgyModel,
   readLedger,
   routeOfAgy,
@@ -26,9 +27,13 @@ import {
   isGoogleOut,
   isClaudeOut,
   isCriticalByRules,
+  isCutOff,
   isQuotaText,
+  isThirdPartyLimit,
+  isThirdPartyOut,
   markClaude,
   markGoogle,
+  markThirdParty,
   outUntil,
   pruneExhausted,
   readExhausted,
@@ -80,6 +85,7 @@ import {
   installArgv,
   labelOf,
   parseAgyRun,
+  resultPathOf,
   MCP_RECIPES,
   connectorsText,
   withMcpAllow,
@@ -105,7 +111,6 @@ import {
 import type { GeminiRun, UsageFile } from './gemini-overlay'
 import {
   EXPERT_TYPE,
-  HANDOFF,
   NEEDS_MODEL,
   QUICK_FIX_TYPE,
   REGISTERED_TIER,
@@ -113,6 +118,7 @@ import {
   briefingText,
   effortFor,
   geminiSpec,
+  handoffOf,
   helperSpecs,
   leadNoteText,
   loweredText,
@@ -371,6 +377,8 @@ type AgyDispatch = {
   isLearned: boolean
   /** The Google quota ran out mid-run: no lesson against the model, and the next model continues it. */
   quotaCut: boolean
+  /** It ended without saying anything about the model (no result, a limit, the clock): sent again, that is no lesson either. */
+  isUnjudged?: boolean
 }
 
 /** The lead's turn in progress: what the "go stronger?" evidence is read from. */
@@ -2352,7 +2360,7 @@ async function afterHelperRun(
     d.tokens = 0
     return
   }
-  const handoff = HANDOFF.exec(answer)?.[1]?.trim()
+  const handoff = handoffOf(answer)
   const signals: string[] = []
   // Stuck on the tier it finished on: the same failure again and again, or most actions failing.
   const stuck = struggleOf(d.actions)
@@ -2569,6 +2577,7 @@ async function spawnGemini(
       r =>
         r.endedAt !== null &&
         !r.quotaCut &&
+        !r.isUnjudged &&
         now - r.endedAt < RESEND_WINDOW_MS &&
         (r.isOk ? isFailedResend(r.task, e.prompt) : isSameTask(r.task, e.prompt)),
     )
@@ -2593,7 +2602,8 @@ async function spawnGemini(
       },
     }
   }
-  const pick = pickAgyModel(tier, kind, [...g.models, ...(g.claudeModels ?? [])], { lessons: await loadRouteLessons($), task: e.prompt, critical })
+  const claudeModels = isThirdPartyOut(await loadExhausted($), now) ? [] : (g.claudeModels ?? [])
+  const pick = pickAgyModel(tier, kind, [...g.models, ...claudeModels], { lessons: await loadRouteLessons($), task: e.prompt, critical })
   if (!pick) return refuse('No Gemini model is available on this account. Use a Claude helper.')
   const model = pick.model
 
@@ -2640,17 +2650,23 @@ async function noteGeminiRun(
   result: unknown,
   e: Record<string, unknown>,
 ): Promise<void> {
-  const out = result as { stdout?: string; stderr?: string } | undefined
+  const out = result as { stdout?: string; stderr?: string; backgroundTaskId?: string } | undefined
   const stdout = out?.stdout ?? ''
   const run = parseAgyRun(stdout)
   const tracked = memory.geminiAgents.get(agentId)
   const isAgy = run !== null || (tracked !== undefined && isAgyCall(tracked, e))
   if (!isAgy) return
-  if (run) await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + savedBy(run, tier) }))
+  // Its command went on in the background: nothing to judge yet. The result comes beside its brief.
+  const isEmpty = stdout.trim() === '' && (out?.stderr ?? '').trim() === ''
+  if (!run && tracked && (isEmpty || e.run_in_background === true || typeof out?.backgroundTaskId === 'string')) {
+    tracked.isAway = true
+    return
+  }
+  if (run && !tracked?.run) await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + savedBy(run, tier) }))
   if (!tracked) return
   // Nothing is lost: agy's result is kept beside its brief, whatever happens to the helper next.
   try {
-    await $.fs.write(tracked.briefPath.replace(/\.md$/, '.result.json'), stdout || (out?.stderr ?? ''))
+    await $.fs.write(resultPathOf(tracked.briefPath), stdout || (out?.stderr ?? ''))
   } catch {
     // the result still reaches the helper
   }
@@ -2672,6 +2688,7 @@ async function noteGeminiRun(
     })
     $.ui.log(`⏸ The Google plan's quota ran out mid-run (${labelOf(a.model)}); its changes stay in the working tree and the best fitting Claude helper continues them`)
   }
+  await noteThirdParty($, run)
   tracked.run = run ?? tracked.run
   const r = tracked.record
   if (run) r.tokens = tokensOf(run)
@@ -2682,6 +2699,21 @@ async function noteGeminiRun(
       : `Gemini ended: ${run.status}`
   r.updated = (await $.clock.now()) / 1000
   await writeAgent($, tracked)
+}
+
+/** agy's limit on the Claude models it serves: those are out until it resets, its Gemini models are not. */
+async function noteThirdParty($: EngineInterface, run: AgyRun | null): Promise<void> {
+  if (!run?.error || !isThirdPartyLimit(run.error)) return
+  await saveExhausted($, markThirdParty(await loadExhausted($), outUntil(run.error, await $.clock.now())))
+}
+
+/** The result a run in the background left beside its brief; null while it still works. */
+async function resultOf($: EngineInterface, tracked: GeminiRun): Promise<AgyRun | null> {
+  try {
+    return parseAgyRun(await $.fs.read(resultPathOf(tracked.briefPath)))
+  } catch {
+    return null
+  }
 }
 
 const isAgyCall = (tracked: GeminiRun, e: Record<string, unknown>): boolean =>
@@ -2706,8 +2738,19 @@ async function endGeminiRun(
 ): Promise<void> {
   const tracked = memory.geminiAgents.get(agentId)
   if (!tracked || tracked.counted) return
-  tracked.counted = true
   const r = tracked.record
+  if (tracked.isAway && !tracked.run) {
+    const run = await resultOf($, tracked)
+    // The helper only waits for its command: its turn ended, the run did not.
+    if (!run && (how === 'answer' || how === 'completed') && handoffOf(answer) === null) return
+    if (run) {
+      tracked.run = run
+      r.tokens = tokensOf(run)
+      await noteThirdParty($, run)
+      await setGemini($, g => ({ ...g, savedUsd: g.savedUsd + savedBy(run, r.tier) }))
+    }
+  }
+  tracked.counted = true
   r.status = finalStatus(tracked.run, how, answer)
   r.activity = finalActivity(r.status, tracked.run, answer)
   const now = await $.clock.now()
@@ -2753,6 +2796,12 @@ async function learnFromAgyRun(
     a.isOk = isOk
     // A run the quota cut off says nothing about the model: counted, but neither a success nor a lesson.
     if (a.quotaCut) {
+      await recordRun($, routeOfAgy(a.model), a.kind, null, run ? run.tokensIn + run.tokensOut : 0)
+      return
+    }
+    // Nor does one without a result, or one that another limit or the clock stopped.
+    if (!isOk && (run === null || isCutOff(run.error ?? '') || isQuotaText(why))) {
+      a.isUnjudged = true
       await recordRun($, routeOfAgy(a.model), a.kind, null, run ? run.tokensIn + run.tokensOut : 0)
       return
     }
@@ -2819,7 +2868,7 @@ async function recordRun($: EngineInterface, route: string, kind: TaskKind, isOk
 
 async function loadRouteLessons($: EngineInterface): Promise<RouteLesson[]> {
   const stored = await $.store.get(ROUTE_LESSONS_KEY)
-  return Array.isArray(stored) ? stored.filter(isRouteLesson) : []
+  return Array.isArray(stored) ? stored.filter(isRouteLesson).filter(isFairLesson) : []
 }
 
 async function saveRouteLessons($: EngineInterface, lessons: RouteLesson[]): Promise<void> {

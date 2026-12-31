@@ -57,6 +57,15 @@ export function effortFor(role: HelperRole, tier: RouterTier, preset: EffortPres
 /** A helper ends its report with this line when it could not finish. */
 export const HANDOFF = /^\s*HANDOFF:\s*(.+)$/im
 
+/** A line that begins with HANDOFF but says there is nothing to hand back ("none needed; the run succeeded"). */
+export const NO_HANDOFF = /^\W*(none\b(?! of)|n\/a\b|not (needed|required|applicable)\b|no (hand-?(off|back)|need)\b|nothing (to hand|left|needed)\b)/i
+
+/** Why a helper handed its task back; null when it did not. */
+export function handoffOf(answer: string): string | null {
+  const why = HANDOFF.exec(answer)?.[1]?.trim()
+  return why && !NO_HANDOFF.test(why) ? why : null
+}
+
 /** What a helper is told about the advisor; the tool answers when the advisor is off. */
 const ASK_LINE = `If the same error keeps coming back, or you face a decision you are not sure of, call ${ASK_TOOL} with the question, the exact error and what you tried: a stronger model answers and you carry on. Use it before handing the task back, and at most twice.`
 

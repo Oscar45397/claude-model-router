@@ -1,6 +1,8 @@
 import type { RouterTier } from '../types'
 import { similarity, wordsOf } from './learn'
 import type { TaskKind } from './kinds'
+import { isQuotaText } from './fallback'
+import { NO_HANDOFF } from './helpers'
 import { KINDS, KIND_LABEL, isKind } from './kinds'
 
 export type { TaskKind } from './kinds'
@@ -108,6 +110,17 @@ export function isRouteLesson(v: unknown): v is RouteLesson {
   if (typeof v !== 'object' || v === null) return false
   const o = v as Record<string, unknown>
   return typeof o.text === 'string' && Array.isArray(o.words) && isKind(o.kind) && typeof o.family === 'string' && typeof o.hits === 'number'
+}
+
+/**
+ * Up to 0.11.5 a model was also blamed for runs that went well ("HANDOFF: none needed"), that were still
+ * going in the background ("no result"), or that a limit or the clock cut off. Those lessons do not count.
+ */
+export function isFairLesson({ why }: Pick<RouteLesson, 'why'>): boolean {
+  if (typeof why !== 'string') return true
+  if (/^Gemini (gave no result|ended: ERROR)/.test(why) || isQuotaText(why)) return false
+  if (/print[ _-]?time-?out|\bGemini('s run)? (hit the (9|nine|time)|timed out|was cut off)\b|\bnot finished yet\b|\b(moved to|in) the background\b/i.test(why)) return false
+  return !NO_HANDOFF.test(why.replace(/^Handed back:\s*/, ''))
 }
 
 /** Lessons that apply to a brief of `kind`: the same kind and a similar brief. */

@@ -10,7 +10,7 @@ import type { RouterTier } from '../types'
  */
 
 /** Until when the Google plan and each Claude tier is out, in ms since the epoch (0: not out). */
-export type Exhausted = { google: number; claude: Partial<Record<RouterTier, number>> }
+export type Exhausted = { google: number; claude: Partial<Record<RouterTier, number>>; /** Only the Claude models that Antigravity serves; its Gemini models go on. */ thirdParty?: number }
 
 export const NOT_EXHAUSTED: Exhausted = { google: 0, claude: {} }
 
@@ -26,7 +26,7 @@ export function readExhausted(v: unknown): Exhausted {
       : {}
   // Before 0.10.1 the Google quota was kept per model family: the latest of them stands for the plan.
   const google = typeof o.google === 'number' ? o.google : Math.max(0, ...Object.values(nums(o.google)))
-  return { google, claude: nums(o.claude) as Exhausted['claude'] }
+  return { google, claude: nums(o.claude) as Exhausted['claude'], ...(typeof o.thirdParty === 'number' ? { thirdParty: o.thirdParty } : {}) }
 }
 
 /** Text that says a plan's quota or usage limit ran out (not an ordinary failure). */
@@ -35,21 +35,35 @@ const QUOTA =
 
 export const isQuotaText = (text: string): boolean => QUOTA.test(text)
 
+/** agy's own limit on the models of others (Claude): its Gemini models are not affected. */
+export const isThirdPartyLimit = (error: string): boolean => /\bthird-party\b.*\b(quota|limit)\b/i.test(error)
+
+/** agy stopped for a reason that says nothing about the model: a limit, or the clock. */
+export const isCutOff = (error: string): boolean => isQuotaText(error) || /\bprint[ _-]?timeout\b/i.test(error)
+
 /** When the limit resets, from the error's wording ("resets in 2h", "retry after 90s"); an hour when it does not say. */
 export function outUntil(text: string, now: number): number {
-  const m = /\b(?:resets?|retry|try again)\b[^0-9]{0,20}(\d+(?:\.\d+)?)\s*(h(?:ours?|rs?)?|m(?:in(?:utes?)?)?|s(?:ec(?:onds?)?)?)\b/i.exec(text)
-  if (!m?.[1] || !m[2]) return now + DEFAULT_OUT_MS
-  const n = Number(m[1])
-  const unit = m[2].toLowerCase()
-  const ms = unit.startsWith('h') ? n * 3_600_000 : unit.startsWith('m') ? n * 60_000 : n * 1000
+  const part = '(\\d+(?:\\.\\d+)?)\\s*(h(?:ours?|rs?)?|m(?:in(?:utes?)?)?|s(?:ec(?:onds?)?)?)(?![a-z])'
+  const said = new RegExp(`\\b(?:resets?|retry|try again)\\b[^0-9]{0,20}((?:${part}\\s*)+)`, 'i').exec(text)?.[1]
+  if (!said) return now + DEFAULT_OUT_MS
+  // "21h52m4s" is one time in three parts.
+  const ms = [...said.matchAll(new RegExp(part, 'gi'))].reduce((sum, [, n, unit]) => {
+    const u = (unit ?? '').toLowerCase()
+    return sum + Number(n) * (u.startsWith('h') ? 3_600_000 : u.startsWith('m') ? 60_000 : 1000)
+  }, 0)
   return now + Math.min(Math.max(ms, 60_000), 24 * 3_600_000)
 }
 
 export const isGoogleOut = (ex: Exhausted, now: number): boolean => ex.google > now
+export const isThirdPartyOut = (ex: Exhausted, now: number): boolean => (ex.thirdParty ?? 0) > now
 export const isClaudeOut = (ex: Exhausted, tier: RouterTier, now: number): boolean => (ex.claude[tier] ?? 0) > now
 
 export function markGoogle(ex: Exhausted, until: number): Exhausted {
   return { ...ex, google: Math.max(ex.google, until) }
+}
+
+export function markThirdParty(ex: Exhausted, until: number): Exhausted {
+  return { ...ex, thirdParty: Math.max(ex.thirdParty ?? 0, until) }
 }
 
 export function markClaude(ex: Exhausted, tier: RouterTier, until: number): Exhausted {
@@ -61,6 +75,7 @@ export function pruneExhausted(ex: Exhausted, now: number): Exhausted {
   return {
     google: ex.google > now ? ex.google : 0,
     claude: Object.fromEntries(Object.entries(ex.claude).filter(([, t]) => (t ?? 0) > now)),
+    ...((ex.thirdParty ?? 0) > now ? { thirdParty: ex.thirdParty } : {}),
   }
 }
 

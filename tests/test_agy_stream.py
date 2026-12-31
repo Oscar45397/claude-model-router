@@ -94,4 +94,14 @@ live.event({"event": "step_update", "step_update": {"step_type": "agent_response
 assert live.tokens == {"input": 10, "cache_read": 4, "output": 5}
 assert agy_stream.one_line("x" * 300).endswith("…") and len(agy_stream.one_line("x" * 300)) == 120
 
+# The result line also goes beside the brief, for a run that went on in the background.
+with tempfile.TemporaryDirectory() as d:
+    kept = Path(d) / "brief-x.result.json"
+    printed = run(STREAM, "", str(kept))
+    assert json.loads(kept.read_text(encoding="utf-8")) == json.loads(printed.strip().splitlines()[-1])
+    assert not list(Path(d).glob("*.part"))
+    run("", "", str(kept))
+    assert json.loads(kept.read_text(encoding="utf-8"))["status"] == "INCOMPLETE"
+    run(STREAM, "", str(Path(d) / "not" / "there.json"))   # can't be written: the pipe goes on
+
 print("agy_stream ok")

@@ -160,6 +160,9 @@ const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
  */
 export type AgyStream = { python: string; script: string; agentsFile: string }
 
+/** Where a run's result is kept: beside its brief. */
+export const resultPathOf = (briefPath: string): string => briefPath.replace(/\.md$/, '.result.json')
+
 /**
  * The one command the Gemini helper runs: the brief is read from a file, so it is never retyped.
  * With `stream`, agy streams its events through the filter; the output is the same result JSON.
@@ -168,7 +171,7 @@ export function agyCommand(agyPath: string, model: string, briefPath: string, st
   const settings = settingsPath ? ` --settings ${shellQuote(settingsPath)}` : ''
   const run = `${shellQuote(agyPath)} -p "$(cat ${shellQuote(briefPath)})" --model ${model}${settings}`
   if (!stream) return `${run} --output-format json --print-timeout 9m`
-  return `${run} --output-format stream-json --print-timeout 9m | ${shellQuote(stream.python)} ${shellQuote(stream.script)} ${shellQuote(stream.agentsFile)}`
+  return `${run} --output-format stream-json --print-timeout 9m | ${shellQuote(stream.python)} ${shellQuote(stream.script)} ${shellQuote(stream.agentsFile)} ${shellQuote(resultPathOf(briefPath))}`
 }
 
 /**
@@ -203,14 +206,16 @@ export const GEMINI_PROMPT = `You hand one task to Gemini through Google's Antig
 How to work:
 1. Run the command your brief gives, exactly as written, once, with the Bash tool and timeout 600000. Do not change it or retype the task into it.
 2. It prints one line of JSON: "status" (SUCCESS when Gemini finished; INCOMPLETE when it stopped without finishing) and "response" (what Gemini says it did).
+   When the command goes on in the background, wait until it has ended before you check or report anything; its output file then holds that line.
 3. Check the work: run \`git status --short\` and \`git diff --stat\` when this is a git repository, and run the check the task names (a test, a build) once. Do not fix anything yourself.
 
 Reply briefly: what Gemini changed (files), the result of your check, and anything the lead should know. Quote Gemini's response only as far as it helps.
 If the output says a quota or usage limit ran out, make your last line: HANDOFF: the Google plan's quota ran out mid-run; Gemini's partial changes are kept in the working tree. Send the same task again and the router continues it on another model.
-Otherwise, if the status is not SUCCESS, the command failed, or the check fails, make your last line: HANDOFF: <one-line reason>`
+Otherwise, if the status is not SUCCESS, the command failed, or the check fails, make your last line: HANDOFF: <one-line reason>
+When all went well, write no line that begins with HANDOFF.`
 
 /** What a finished `agy -p --output-format json` run printed: its status and tokens. */
-export type AgyRun = { status: string; tokensIn: number; tokensOut: number; cached: number }
+export type AgyRun = { status: string; tokensIn: number; tokensOut: number; cached: number; /** Why it stopped, when agy says so. */ error?: string }
 
 export function parseAgyRun(stdout: string): AgyRun | null {
   const start = stdout.indexOf('{"conversation_id"')
@@ -218,6 +223,7 @@ export function parseAgyRun(stdout: string): AgyRun | null {
   try {
     const v = JSON.parse(text.split('\n')[0] ?? '') as {
       status?: string
+      error?: unknown
       usage?: { input_tokens?: number; output_tokens?: number; thinking_tokens?: number; cache_read_tokens?: number }
     }
     if (typeof v.status !== 'string') return null
@@ -227,6 +233,7 @@ export function parseAgyRun(stdout: string): AgyRun | null {
       tokensIn: u.input_tokens ?? 0,
       tokensOut: (u.output_tokens ?? 0) + (u.thinking_tokens ?? 0),
       cached: u.cache_read_tokens ?? 0,
+      ...(typeof v.error === 'string' && v.error !== '' ? { error: v.error } : {}),
     }
   } catch {
     return null

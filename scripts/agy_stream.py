@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Filter for `agy -p ... --output-format stream-json`: live activity for the claude-overlay.
 
-    agy -p "..." --output-format stream-json | python3 agy_stream.py <agents file>
+    agy -p "..." --output-format stream-json | python3 agy_stream.py <agents file> [<result file>]
 
 Reads agy's events from stdin, one JSON object per line. While the run works it updates
 `activity`, `tokens` and `updated` in the overlay's agents file (claude-overlay docs/ADDONS.md,
@@ -9,6 +9,7 @@ Contract 4), which model-router wrote before the run. It never creates that file
 overlay there is nothing to update. On stdout it prints only what `--output-format json` would:
 the final result as one JSON line (plus any line that is not JSON, such as an error). A run
 that ends without a result prints {"conversation_id", "status": "INCOMPLETE", "response", "usage"}.
+That line also goes to the result file, so a run that went on in the background is still found.
 
 Local only: no network, no model calls. Never fails the pipe: any error here only stops the
 live updates.
@@ -152,8 +153,21 @@ class Live:
         return None
 
 
+def keep(path, line):
+    """The result beside the brief, whole or not at all."""
+    if not path:
+        return
+    try:
+        with open(path + ".part", "w", encoding="utf-8") as f:
+            f.write(line + "\n")
+        os.replace(path + ".part", path)
+    except OSError:
+        pass
+
+
 def main(argv):
     live = Live(argv[1] if len(argv) > 1 else None)
+    result_file = argv[2] if len(argv) > 2 else None
     result = None
     for line in iter(sys.stdin.readline, ""):
         text = line.strip()
@@ -172,7 +186,9 @@ def main(argv):
             res = ev.get("result") if ev.get("event") == "result" else None
         if res is not None:
             result = res
-            print(json.dumps(res, ensure_ascii=False), flush=True)
+            text = json.dumps(res, ensure_ascii=False)
+            keep(result_file, text)
+            print(text, flush=True)
             live.write(force=True)
         else:
             live.write()
@@ -180,11 +196,13 @@ def main(argv):
         live.set_activity("Gemini stopped without a result")
         live.write(force=True)
         t = live.tokens
-        print(json.dumps({"conversation_id": live.conversation or "", "status": "INCOMPLETE",
-                          "response": live.last_text.strip()[-2000:],
-                          "usage": {"input_tokens": t["input"], "output_tokens": t["output"],
-                                    "thinking_tokens": 0, "cache_read_tokens": t["cache_read"]}},
-                         ensure_ascii=False), flush=True)
+        text = json.dumps({"conversation_id": live.conversation or "", "status": "INCOMPLETE",
+                           "response": live.last_text.strip()[-2000:],
+                           "usage": {"input_tokens": t["input"], "output_tokens": t["output"],
+                                     "thinking_tokens": 0, "cache_read_tokens": t["cache_read"]}},
+                          ensure_ascii=False)
+        keep(result_file, text)
+        print(text, flush=True)
     return 0
 
 

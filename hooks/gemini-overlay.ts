@@ -1,6 +1,7 @@
 import type { RouterTier } from '../types'
 import type { AgyRun } from './gemini'
 import { labelOf } from './gemini'
+import { handoffOf } from './helpers'
 
 /**
  * Gemini runs in the claude-overlay panel, from local files only (no model
@@ -35,8 +36,8 @@ export type AgentRecord = {
   tokens: { input: number; cache_read: number; output: number }
 }
 
-/** A Gemini run while it is tracked: its record, where it goes, and the brief its command reads. */
-export type GeminiRun = { record: AgentRecord; file: string | null; briefPath: string; run: AgyRun | null; counted: boolean }
+/** A Gemini run while it is tracked: its record, where it goes, and the brief its command reads. isAway: its command went on in the background, so its outcome comes later. */
+export type GeminiRun = { record: AgentRecord; file: string | null; briefPath: string; run: AgyRun | null; counted: boolean; isAway?: boolean }
 
 const safeId = (s: string): string => s.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 60)
 
@@ -79,12 +80,12 @@ export function finalStatus(run: AgyRun | null, how: 'answer' | 'aborted' | 'ref
   if (how === 'aborted' || how === 'stopped') return 'stopped'
   if (how === 'error' || how === 'refusal' || how === 'failed') return 'failed'
   if (!run || run.status !== 'SUCCESS') return 'failed'
-  return /(^|\n)\s*HANDOFF:/.test(answer) ? 'failed' : 'done'
+  return handoffOf(answer) !== null ? 'failed' : 'done'
 }
 
 /** The last line a finished helper leaves on its row. */
 export function finalActivity(status: AgentStatus, run: AgyRun | null, answer: string): string {
-  const handoff = /(^|\n)\s*HANDOFF:\s*(.+)/.exec(answer)?.[2]?.trim()
+  const handoff = handoffOf(answer)
   if (handoff) return `Handed back: ${handoff}`.slice(0, 160)
   if (status === 'done') return 'Done: Gemini finished and the work was checked'
   if (status === 'stopped') return 'Stopped'

@@ -4,14 +4,14 @@ import type { On } from 'claude-code'
 
 import { ASK_TOOL, advisorTier } from '../hooks/advise'
 import { classifyByRules, judgeByRules, parseJudgement, parseVerdict, tierOf } from '../hooks/classify'
-import { NEEDS_MODEL, briefingText, leadNoteText, loweredText, reminderText } from '../hooks/helpers'
+import { NEEDS_MODEL, briefingText, handoffOf, leadNoteText, loweredText, reminderText } from '../hooks/helpers'
 import type { NoteInput } from '../hooks/helpers'
 import { breakEvenSteps, handOffUsd, leadStepUsd, leadWouldPayUsd, rewriteUsd } from '../hooks/economics'
 import { KEEP_MIN_TOKENS, KEEP_SURE_MAX, isCacheHit, keepFor, marginMs } from '../hooks/keeper'
 import { agyCommand, agyRunSettings, canStream, findAgyArgv, installArgv, labelOf, parseAgyClaude, parseAgyRun, parseMcpList, parseModels, pickGeminiModel, withMcpAllow } from '../hooks/gemini'
 import { kindByRules } from '../hooks/kinds'
 import { NOT_EXHAUSTED, isCriticalByRules, isGoogleOut, isQuotaText, markGoogle, outUntil, readExhausted } from '../hooks/fallback'
-import { addRouteLesson, addToLedger, bestClaudeTier, EMPTY_LEDGER, googleShare, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
+import { addRouteLesson, addToLedger, bestClaudeTier, EMPTY_LEDGER, googleShare, isFairLesson, nudgeText, noteRouteSuccess, pickAgyModel, strengthsText, usageText } from '../hooks/routes'
 import { addRun, buildUsageCard, dayOf, finalActivity, finalStatus, readUsage } from '../hooks/gemini-overlay'
 import {
   addLesson,
@@ -2065,7 +2065,7 @@ describe('Gemini runs in the claude-overlay', () => {
     expect(agyCommand('/a/agy', 'gemini-4-neon-high', '/b/brief.md')).toBe(`'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format json --print-timeout 9m`)
     const live = agyCommand('/a/agy', 'gemini-4-neon-high', '/b/brief.md', { python: '/usr/bin/python3', script: "/p/it's/agy_stream.py", agentsFile: '/h/.claude/overlay/agents/gemini-x.json' })
     expect(live).toBe(
-      `'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format stream-json --print-timeout 9m | '/usr/bin/python3' '/p/it'\\''s/agy_stream.py' '/h/.claude/overlay/agents/gemini-x.json'`,
+      `'/a/agy' -p "$(cat '/b/brief.md')" --model gemini-4-neon-high --output-format stream-json --print-timeout 9m | '/usr/bin/python3' '/p/it'\\''s/agy_stream.py' '/h/.claude/overlay/agents/gemini-x.json' '/b/brief.result.json'`,
     )
     expect(canStream('Darwin')).toBe(true)
     expect(canStream('Linux')).toBe(true)
@@ -2618,6 +2618,116 @@ describe('routing by strength', () => {
     expect(usage.text).toContain('Gemini 4 Hydrogen (Google plan)')
     expect(usage.text).toContain('0% ok')
     expect(usage.text).toContain('Gemini 4 Hydrogen failed at visual and UI design')
+  })
+
+  const TASK = 'Redesign the onboarding screen layout with a hero card'
+  const failedRun = (error: string) =>
+    JSON.stringify({ conversation_id: 'c', status: 'ERROR', response: 'half done', error, usage: { input_tokens: 10, output_tokens: 2 } })
+  /** The model the next run of TASK gets after a first one that printed `stdout` and ended with `answer`. */
+  const nextModel = async ($: Engine, on: On, stdout: string, answer: string, stored: Record<string, unknown> = {}) => {
+    const seen = engine(on, OPUS, 'sonnet | ui | normal | screen redesign', stored)
+    seen.agy = 'neon-less'
+    await start($)
+    await checked($)
+    if (answer) {
+      const first = await spawnAs($, OPUS, GEMINI, TASK)
+      seen.agyStdout = stdout
+      await agyRan($, first)
+      await endTurn($, first, answer)
+    }
+    await spawnAs($, OPUS, GEMINI, `${TASK} and a footer`)
+    return /--model (\S+)/.exec(lastSpawn(seen)?.prompt ?? '')?.[1]
+  }
+
+  test('"HANDOFF: none needed" is not a hand-back, so it teaches nothing against the model', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | ui | normal | screen redesign')
+    await start($)
+    await checked($)
+    const first = await spawnAs($, OPUS, GEMINI, TASK)
+    seen.agyStdout = SUCCESS
+    await agyRan($, first)
+    await endTurn($, first, 'All tests pass.\nHANDOFF: none needed; the run succeeded and the check passes')
+    const usage = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(usage.text).toContain('100% ok')
+    expect(usage.text).not.toContain('failed at')
+  })
+
+  test('a run cut off by the clock teaches nothing against the model', async ($, on) => {
+    const cut = failedRun('print timeout after 9m0s with the turn still in progress; the response is partial')
+    expect(await nextModel($, on, cut, 'Half is committed.\nHANDOFF: Gemini hit the 9-minute print timeout')).toBe('gemini-4-hydrogen-high')
+  })
+
+  test('a run stopped by a Google limit teaches nothing against the model', async ($, on) => {
+    const out = failedRun('Individual quota reached. Please upgrade your subscription. Resets in 2h1m4s')
+    expect(await nextModel($, on, out, 'HANDOFF: nothing was changed')).toBe('gemini-4-hydrogen-high')
+  })
+
+  test('a run that never gave a result teaches nothing against the model', async ($, on) => {
+    expect(await nextModel($, on, 'error: not signed in', 'The command failed.\nHANDOFF: agy is not signed in')).toBe('gemini-4-hydrogen-high')
+  })
+
+  test('lessons an older version learned from such runs no longer count, a real failure still does', async ($, on) => {
+    const lesson = (why: string) => ({ text: TASK, words: ['redesign', 'onboarding', 'screen', 'layout', 'hero', 'card'], kind: 'ui', family: 'gemini-4-hydrogen', why, hits: 3, cleanRuns: 0, at: clock.now() })
+    expect(await nextModel($, on, '', '', { routeLessons: [lesson('Gemini gave no result')] })).toBe('gemini-4-hydrogen-high')
+    for (const why of [
+      'Handed back: none needed; the run succeeded and the check pa…',
+      'Handed back: Gemini ended with status ERROR (print_timeout) …',
+      'Handed back: Gemini timed out with status ERROR; piece 1 is …',
+      'Handed back: the agy run was moved to the background (task b…',
+      'Handed back: the Gemini run has not finished yet (no output …',
+      'Handed back: Gemini quota exhausted (RESOURCE_EXHAUSTED, res…',
+    ]) expect([why, isFairLesson({ why })]).toEqual([why, false])
+    for (const why of ['the lead sent it again', 'Handed back: none of the tests pass', 'Handed back: the combined pytest check fails with 3 existing…'])
+      expect([why, isFairLesson({ why })]).toEqual([why, true])
+  })
+
+  test('a real failure an older version learned still counts', async ($, on) => {
+    const lesson = { text: TASK, words: ['redesign', 'onboarding', 'screen', 'layout', 'hero', 'card'], kind: 'ui', family: 'gemini-4-hydrogen', why: 'Handed back: build fails after the layout change', hits: 1, cleanRuns: 0, at: clock.now() }
+    expect(await nextModel($, on, '', '', { routeLessons: [lesson] })).toBe('claude-opus-5-5-high')
+  })
+
+  test('the limit on Claude models at Google passes those over until it resets, and leaves Gemini alone', async ($, on) => {
+    const seen = engine(on, OPUS, 'opus | refactor | normal | split a module')
+    await start($)
+    await checked($)
+    const first = await spawnAs($, OPUS, GEMINI, 'Split the config module into three files')
+    expect(lastSpawn(seen)?.prompt).toContain('--model claude-opus-5-5-high')
+    seen.agyStdout = failedRun('Third-party quota reached. Please switch to Gemini models. Resets in 21h52m4s')
+    await agyRan($, first)
+    await endTurn($, first, 'HANDOFF: the limit was reached')
+    await spawnAs($, OPUS, GEMINI, 'Move the date helpers of the calendar into one shared package')
+    expect(lastSpawn(seen)?.prompt).toContain('--model gemini-4-neon-high')
+  })
+
+  test('a reset time in several parts is read whole; words like "none needed" are told from a real hand-back', () => {
+    expect(outUntil('Resets in 21h52m4s', 0)).toBe(((21 * 60 + 52) * 60 + 4) * 1000)
+    expect(outUntil('resets in 2h', 0)).toBe(2 * 3_600_000)
+    expect(outUntil('try again in 5 minutes', 0)).toBe(5 * 60_000)
+    expect(outUntil('quota reached', 0)).toBe(3_600_000)
+    expect(handoffOf('Done.\nHANDOFF: none needed; it passed')).toBeNull()
+    expect(handoffOf('Done.\nHANDOFF: N/A')).toBeNull()
+    expect(handoffOf('HANDOFF: none of the tests pass')).toBe('none of the tests pass')
+    expect(handoffOf('HANDOFF: nothing was changed')).toBe('nothing was changed')
+  })
+
+  test('a run that goes on in the background is judged when it is over, not before', async ($, on) => {
+    const seen = engine(on, OPUS, 'sonnet | ui | normal | screen redesign')
+    seen.agy = 'neon-less'
+    await start($)
+    await checked($)
+    const first = await spawnAs($, OPUS, GEMINI, TASK)
+    const [briefPath] = Object.keys(seen.files).filter(path => /\/brief-[^/]+\.md$/.test(path))
+    seen.agyStdout = ''
+    await $.tool.call({ tool: 'Bash', command: `agy -p "$(cat '${briefPath}')" --model x`, agentId: first } as Parameters<Engine['tool']['call']>[0])
+    await endTurn($, first, 'Gemini is still running in the background.')
+    const during = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(during.text).not.toContain('0% ok')
+    expect(during.text).not.toContain('failed at')
+    // The command wrote its result beside the brief when it ended.
+    seen.files[(briefPath ?? '').replace(/\.md$/, '.result.json')] = SUCCESS
+    await endTurn($, first, 'Gemini redesigned the screen; the tests pass.')
+    const after = await $.command.run({ command: 'router', args: 'usage', ...BY_HAND })
+    expect(after.text).toContain('100% ok')
   })
 
   test('Claude helper runs go into the usage record too', async ($, on) => {
